@@ -1,0 +1,5 @@
+name: section_256_noheader
+strategy: section
+max_tokens: 256
+overlap_tokens: 32
+prepend_header: false

@@ -1,11 +1,18 @@
-"""Command-line interface for evidence-desk ingestion and corpus reporting."""
+"""Command-line interface for evidence-desk ingestion, reporting, indexing, and search."""
 
 import argparse
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
+from evidence_desk.retrieval import (
+    DEFAULT_EMBED_MODEL,
+    build_index,
+    load_chunking_config,
+    search_index,
+)
 from evidence_desk.utils import configure_logging, get_logger
 
 
@@ -13,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="evidence-desk",
-        description="Evidence-grounded RAG corpus ingestion CLI.",
+        description="Evidence-grounded RAG corpus ingestion and retrieval CLI.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -38,16 +45,99 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("configs/medical.yaml"),
         help="Path to the corpus YAML configuration file.",
     )
+
+    build_cmd = subparsers.add_parser(
+        "build-index",
+        help="Chunk documents.jsonl and build dense + BM25 retrieval indexes.",
+    )
+    build_cmd.add_argument(
+        "--config",
+        type=str,
+        default="section_256",
+        help="Chunking config name under configs/chunking/ or path to YAML file.",
+    )
+    build_cmd.add_argument(
+        "--corpus-config",
+        type=Path,
+        default=Path("configs/medical.yaml"),
+        help="Corpus YAML path used to locate documents.jsonl by default.",
+    )
+    build_cmd.add_argument(
+        "--documents",
+        type=Path,
+        default=None,
+        help="Optional explicit path to documents.jsonl.",
+    )
+    build_cmd.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_EMBED_MODEL,
+        help="fastembed model name (default: BAAI/bge-small-en-v1.5).",
+    )
+    build_cmd.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Optional output directory (default: data/indexes/<config_name>).",
+    )
+    build_cmd.add_argument(
+        "--rrf-k",
+        type=int,
+        default=60,
+        help="Default RRF smoothing constant stored in manifest.json.",
+    )
+
+    search_cmd = subparsers.add_parser(
+        "search",
+        help="Search a built index using dense, bm25, or hybrid retrieval.",
+    )
+    search_cmd.add_argument(
+        "--index",
+        type=str,
+        default="section_256",
+        help="Index name under data/indexes/ or explicit index directory.",
+    )
+    search_cmd.add_argument(
+        "--query",
+        type=str,
+        required=True,
+        help="Query string to search.",
+    )
+    search_cmd.add_argument(
+        "--k",
+        type=int,
+        default=5,
+        help="Number of top results to return.",
+    )
+    search_cmd.add_argument(
+        "--mode",
+        choices=["dense", "bm25", "hybrid"],
+        default="hybrid",
+        help="Retrieval mode.",
+    )
+    search_cmd.add_argument(
+        "--rrf-k",
+        type=int,
+        default=None,
+        help="Optional override for RRF constant k (default: manifest value).",
+    )
     return parser
+
+
+def _preview_text(text: str, limit: int = 200) -> str:
+    compact = re.sub(r"\s+", " ", text).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit].rstrip() + "..."
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    corpus_cfg = load_corpus_config(args.config)
 
     if args.command == "ingest":
+        corpus_cfg = load_corpus_config(args.config)
         if args.limit is not None and args.limit <= 0:
             parser.error("--limit must be a positive integer")
         settings = Settings()
@@ -73,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "report":
+        corpus_cfg = load_corpus_config(args.config)
         log_settings = LogSettings()
         run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
         report_path = write_corpus_report(
@@ -81,6 +172,59 @@ def main(argv: Sequence[str] | None = None) -> int:
             topic=corpus_cfg.topic,
         )
         print(f"[run_id={run_id}] Generated corpus report at {report_path}")
+        return 0
+
+    if args.command == "build-index":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        chunk_cfg = load_chunking_config(args.config)
+        docs_path = args.documents or load_corpus_config(args.corpus_config).documents_path
+        manifest = build_index(
+            documents_path=docs_path,
+            chunking_config=chunk_cfg,
+            out_dir=args.out_dir,
+            model_name=args.model,
+            rrf_k=args.rrf_k,
+        )
+        print(
+            f"[run_id={run_id}] Built index '{manifest['index_name']}' "
+            f"(docs={manifest['doc_count']}, chunks={manifest['chunk_count']}, "
+            f"model={manifest['model_name']}, build_s={manifest['build_seconds']}, "
+            f"embed_s={manifest['embed_seconds']})"
+        )
+        return 0
+
+    if args.command == "search":
+        if args.k <= 0:
+            parser.error("--k must be a positive integer")
+        if not args.query.strip():
+            parser.error("--query must not be empty")
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        result = search_index(
+            index_ref=args.index,
+            query=args.query,
+            top_k=args.k,
+            mode=args.mode,
+            rrf_k=args.rrf_k,
+        )
+        print(
+            f"[run_id={run_id}] index={result.index_name} mode={result.mode} "
+            f"k={args.k} query={result.query!r}"
+        )
+        for hit in result.hits:
+            print(
+                f"#{hit.rank} score={hit.score:.4f} pmcid={hit.chunk.pmcid} "
+                f'heading="{hit.chunk.heading_path}"'
+            )
+            print(f"   {_preview_text(hit.chunk.text, limit=200)}")
+            print(f"   Citation: {hit.citation}")
+        timings = result.timings_ms
+        print(
+            f"Latencies (ms): load={timings['load_ms']} embed={timings['embed_ms']} "
+            f"dense={timings['dense_ms']} bm25={timings['bm25_ms']} "
+            f"fusion={timings['fusion_ms']} total={timings['total_ms']}"
+        )
         return 0
 
     parser.error(f"Unknown command: {args.command}")

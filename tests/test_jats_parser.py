@@ -1,5 +1,7 @@
 """Unit tests for JATS XML parsing, license verification, and artifact dropping."""
 
+import logging
+
 import pytest
 
 from evidence_desk.ingestion.jats_parser import parse_jats_xml
@@ -52,6 +54,10 @@ _JATS_NS_FULL_CC_BY = """<?xml version="1.0" encoding="UTF-8"?>
           <title>Background</title>
           <p>Synthetic <bold>summary</bold> paragraph.</p>
         </sec>
+        <sec>
+          <title>Supplementary Information</title>
+          <p>The online version contains supplementary material available at 10.1000/supp.</p>
+        </sec>
       </abstract>
     </article-meta>
   </front>
@@ -59,8 +65,12 @@ _JATS_NS_FULL_CC_BY = """<?xml version="1.0" encoding="UTF-8"?>
     <sec id="s1">
       <title>Introduction</title>
       <p>
-        Clean inline text with <italic>emphasis</italic> and citation
-        [<xref ref-type="bibr" rid="r1">1</xref>].
+        Clean inline text with <italic>emphasis</italic> and bracket citation
+        [<xref ref-type="bibr" rid="r1">1</xref>, <xref ref-type="bibr" rid="r2">2</xref>],
+        superscript range<sup><xref ref-type="bibr" rid="r3">108</xref>–<xref
+        ref-type="bibr" rid="r4">115</xref></sup>,
+        and Fig. <xref ref-type="fig" rid="f1">1</xref> plus Table
+        <xref ref-type="table" rid="t1">2</xref>.
       </p>
       <fig id="f1">
         <caption><p>FIG_SECRET_SHOULD_BE_DROPPED</p></caption>
@@ -83,6 +93,21 @@ _JATS_NS_FULL_CC_BY = """<?xml version="1.0" encoding="UTF-8"?>
         </list>
         <p>Nested list:<list><list-item><p>Item A?</p><p>Item B.</p></list-item></list></p>
       </sec>
+    </sec>
+    <sec id="b1"><title>Acknowledgements</title><p>Thank you.</p></sec>
+    <sec id="b2"><title>Funding</title><p>Grant 123.</p></sec>
+    <sec id="b3">
+      <title>Declarations</title>
+      <sec><title>Competing interests</title><p>None.</p></sec>
+      <sec><title>Ethics approval</title><p>Approved.</p></sec>
+    </sec>
+    <sec id="b4"><title>Author contributions</title><p>JR wrote draft.</p></sec>
+    <sec id="b5"><title>Data availability</title><p>Upon request.</p></sec>
+    <sec id="b6"><title>Abbreviations</title><p>PD: synthetic disease.</p></sec>
+    <sec id="b7"><title>Publisher’s note</title><p>Neutral note.</p></sec>
+    <sec id="b8">
+      <title>Online Resource</title>
+      <p>The online version contains supplementary material available at 10.1000/ext.</p>
     </sec>
   </body>
   <back>
@@ -117,6 +142,31 @@ _JATS_CC0_WRAPPED = """<?xml version="1.0" encoding="UTF-8"?>
 </pmc-articleset>
 """
 
+_JATS_HEADING_ORDER = """<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:ali="http://www.niso.org/schemas/ali/1.0/">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="pmcid">PMC9000003</article-id>
+      <title-group><article-title>Sibling Paragraph Attribution Test</article-title></title-group>
+      <permissions>
+        <license><ali:license_ref>https://creativecommons.org/licenses/by/4.0/</ali:license_ref></license>
+      </permissions>
+    </article-meta>
+  </front>
+  <body>
+    <sec>
+      <title>A</title>
+      <p>p1</p>
+      <sec>
+        <title>B</title>
+        <p>p2</p>
+      </sec>
+      <p>p3</p>
+    </sec>
+  </body>
+</article>
+"""
+
 
 def _make_license_article(permissions_xml: str, include_body: bool = True) -> str:
     body = "<body><sec><title>Intro</title><p>Valid prose.</p></sec></body>" if include_body else ""
@@ -134,10 +184,15 @@ def _make_license_article(permissions_xml: str, include_body: bool = True) -> st
 """
 
 
-def test_parse_cc_by_namespaced_and_drops_refs_figs_tables() -> None:
-    result = parse_jats_xml(_JATS_NS_FULL_CC_BY)
+def test_parse_cc_by_namespaced_drops_citations_boilerplate_and_artifacts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="evidence_desk"):
+        result = parse_jats_xml(_JATS_NS_FULL_CC_BY)
+
     assert result.skip_reason is None
     assert result.subjects == ("Systematic Review",)
+    assert result.dropped_boilerplate_sections == 10
     rec = result.record
     assert rec is not None
     assert rec.pmcid == "PMC9000001"
@@ -151,11 +206,16 @@ def test_parse_cc_by_namespaced_and_drops_refs_figs_tables() -> None:
     assert rec.license.type == "CC BY"
     assert rec.license.url == "https://creativecommons.org/licenses/by/4.0/"
     assert rec.article_url == "https://pmc.ncbi.nlm.nih.gov/articles/PMC9000001/"
+    assert rec.dropped_boilerplate_sections == 10
 
     headings = [sec.heading for sec in rec.sections]
     assert headings == ["Abstract > Background", "Introduction", "Introduction > Subcohort"]
+    intro_text = rec.sections[1].text
+    assert (
+        intro_text == "Clean inline text with emphasis and bracket citation, superscript range, "
+        "and Fig. 1 plus Table 2."
+    )
     joined_text = "\n".join(sec.text for sec in rec.sections)
-    assert "Clean inline text with emphasis and citation [1]." in joined_text
     assert "- First bullet item" in joined_text
     assert "Nested list: Item A? Item B." in joined_text
     assert "FIG_SECRET_SHOULD_BE_DROPPED" not in joined_text
@@ -164,8 +224,51 @@ def test_parse_cc_by_namespaced_and_drops_refs_figs_tables() -> None:
     assert "REF_ENTRY_SHOULD_BE_DROPPED" not in joined_text
     assert "RAW_TEX_DROPPED" not in joined_text
     assert "SVG_GLYPH_DROPPED" not in joined_text
-    assert "<svg>" not in joined_text
+    assert "Thank you." not in joined_text
+    assert "Grant 123." not in joined_text
     assert "<italic>" not in joined_text
+    assert any("Dropped boilerplate sections" in msg for msg in caplog.messages)
+
+
+def test_trailing_sibling_paragraph_attributed_to_outer_heading_in_order() -> None:
+    result = parse_jats_xml(_JATS_HEADING_ORDER)
+    assert result.record is not None
+    assert [(sec.heading, sec.text) for sec in result.record.sections] == [
+        ("A", "p1"),
+        ("A > B", "p2"),
+        ("A", "p3"),
+    ]
+
+
+def test_citation_removal_preserves_non_bibr_brackets_and_fig_table_xrefs() -> None:
+    xml_doc = """<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:ali="http://www.niso.org/schemas/ali/1.0/">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="pmcid">PMC9000010</article-id>
+      <title-group><article-title>Citation Edge Cases</article-title></title-group>
+      <permissions>
+        <license><ali:license_ref>https://creativecommons.org/licenses/by/4.0/</ali:license_ref></license>
+      </permissions>
+    </article-meta>
+  </front>
+  <body>
+    <sec>
+      <title>Results</title>
+      <p>
+        Effect size [0.5–1.2] in cohort (n = 10) matched baseline<xref ref-type="bibr">1</xref>
+        [<xref ref-type="bibr">2</xref>–<xref ref-type="bibr">5</xref>]
+        (see Table <xref ref-type="table">1</xref>).
+      </p>
+    </sec>
+  </body>
+</article>"""
+    result = parse_jats_xml(xml_doc)
+    assert result.record is not None
+    assert (
+        result.record.sections[0].text
+        == "Effect size [0.5–1.2] in cohort (n = 10) matched baseline (see Table 1)."
+    )
 
 
 def test_parse_cc0_and_missing_optional_fields() -> None:

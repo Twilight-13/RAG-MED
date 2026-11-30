@@ -1,0 +1,5 @@
+name: section_512
+strategy: section
+max_tokens: 512
+overlap_tokens: 64
+prepend_header: true

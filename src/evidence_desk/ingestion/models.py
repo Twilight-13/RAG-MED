@@ -31,6 +31,7 @@ class DocumentRecord(BaseModel):
     license: LicenseInfo
     article_url: str
     inclusion_reason: str
+    dropped_boilerplate_sections: int = 0
     sections: list[Section]
 
     def word_count(self) -> int:

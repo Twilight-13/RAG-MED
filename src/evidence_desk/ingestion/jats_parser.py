@@ -13,6 +13,9 @@ from evidence_desk.ingestion.xml_utils import (
     find_first_descendant,
     local_name,
 )
+from evidence_desk.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 # Elements dropped from narrative extraction per corpus specification
 _IGNORED_TAGS = frozenset(
@@ -47,6 +50,92 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _BLOCK_BOUNDARY_TAGS = frozenset(
     {"p", "list", "list-item", "disp-quote", "statement", "title", "label"}
 )
+_BIBR_MARKER = "\x00BIBR\x00"
+_BIBR_BRACKET_RE = re.compile(r"\s*\[\s*\x00BIBR\x00(?:[\s,;–—\-]*\x00BIBR\x00)*\s*\]")
+_BIBR_PAREN_RE = re.compile(r"\s*\(\s*\x00BIBR\x00(?:[\s,;–—\-]*\x00BIBR\x00)*\s*\)")
+_BIBR_CHAIN_RE = re.compile(r"\x00BIBR\x00(?:[\s,;–—\-]*\x00BIBR\x00)+")
+_BIBR_BEFORE_PUNCT_RE = re.compile(r"\s*\x00BIBR\x00(?=[.,;:!?)])")
+_BIBR_OPEN_DELIM_RE = re.compile(r"([(\[])\s*[;,]\s*")
+
+_BOILERPLATE_HEADINGS = frozenset(
+    {
+        "supplementary information",
+        "supplementary material",
+        "supplementary materials",
+        "supporting information",
+        "supplementary data",
+        "electronic supplementary material",
+        "supplementary file",
+        "supplementary files",
+        "acknowledgement",
+        "acknowledgements",
+        "acknowledgment",
+        "acknowledgments",
+        "funding",
+        "funding information",
+        "funding statement",
+        "funding sources",
+        "sources of funding",
+        "financial support",
+        "declaration",
+        "declarations",
+        "declaration of interest",
+        "declaration of interests",
+        "declaration of competing interest",
+        "declaration of competing interests",
+        "declarations of interest",
+        "author contribution",
+        "author contributions",
+        "authors contribution",
+        "authors contributions",
+        "authors' contributions",
+        "author's contributions",
+        "credit authorship contribution statement",
+        "competing interest",
+        "competing interests",
+        "conflict of interest",
+        "conflicts of interest",
+        "conflict of interest statement",
+        "conflicts of interest statement",
+        "ethics",
+        "ethics statement",
+        "ethics statements",
+        "ethics approval",
+        "ethics approval and consent to participate",
+        "ethical approval",
+        "ethical statement",
+        "institutional review board statement",
+        "informed consent statement",
+        "consent for publication",
+        "data availability",
+        "data availability statement",
+        "code availability",
+        "code availability statement",
+        "data and code availability",
+        "data and code availability statement",
+        "availability of data and materials",
+        "availability of data",
+        "abbreviations",
+        "list of abbreviations",
+        "disclosure",
+        "disclosures",
+        "financial disclosure",
+        "financial disclosures",
+        "publisher's note",
+        "publishers note",
+        "publisher note",
+    }
+)
+_SUPP_LINK_TEXT_RE = re.compile(
+    r"^(?:"
+    r"(?:the\s+)?(?:online\s+version\s+contains\s+)?(?:electronic\s+)?"
+    r"(?:supplementary|supporting)\s+(?:material|information|data|files?)\b"
+    r".{0,160}?(?:available\s+at|below\s+is\s+the\s+link|https?://|10\.\d{4,9}/)"
+    r"|below\s+is\s+the\s+link\s+to\s+the\s+(?:electronic\s+)?(?:supplementary|supporting)"
+    r"\s+(?:material|information)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +145,29 @@ class ParseResult:
     record: DocumentRecord | None
     skip_reason: str | None = None
     subjects: tuple[str, ...] = ()
+    dropped_boilerplate_sections: int = 0
+
+
+def _normalize_heading_for_boilerplate(heading: str) -> str:
+    leaf = heading.split(">")[-1].strip()
+    leaf = leaf.replace("\u2019", "'").replace("\u2018", "'")
+    leaf = re.sub(r"^\s*\d+(?:\.\d+)*[.:)]?\s*", "", leaf)
+    leaf = leaf.strip(" .:;,-").lower()
+    return _WHITESPACE_RE.sub(" ", leaf)
+
+
+def is_boilerplate_heading(heading: str) -> bool:
+    """Return True if a section heading denotes non-evidence boilerplate."""
+    normalized = _normalize_heading_for_boilerplate(heading)
+    return normalized in _BOILERPLATE_HEADINGS
+
+
+def is_supplementary_link_only_text(text: str) -> bool:
+    """Return True if section text consists solely of a supplementary-link notice."""
+    compact = _WHITESPACE_RE.sub(" ", text).strip()
+    if not compact or len(compact) > 400:
+        return False
+    return bool(_SUPP_LINK_TEXT_RE.match(compact))
 
 
 def _clean_inline_text(elem: ET.Element) -> str:
@@ -64,6 +176,9 @@ def _clean_inline_text(elem: ET.Element) -> str:
     def _walk(node: ET.Element, is_root: bool = False) -> None:
         tag = local_name(node.tag)
         if tag in _IGNORED_TAGS:
+            return
+        if tag == "xref" and node.attrib.get("ref-type", "").strip().lower() == "bibr":
+            parts.append(_BIBR_MARKER)
             return
         if tag == "break":
             parts.append(" ")
@@ -81,7 +196,15 @@ def _clean_inline_text(elem: ET.Element) -> str:
             parts.append(" ")
 
     _walk(elem, is_root=True)
-    return _WHITESPACE_RE.sub(" ", "".join(parts)).strip()
+    raw = "".join(parts)
+    if _BIBR_MARKER in raw:
+        raw = _BIBR_BRACKET_RE.sub("", raw)
+        raw = _BIBR_PAREN_RE.sub("", raw)
+        raw = _BIBR_CHAIN_RE.sub(_BIBR_MARKER, raw)
+        raw = _BIBR_BEFORE_PUNCT_RE.sub("", raw)
+        raw = raw.replace(_BIBR_MARKER, " ")
+        raw = _BIBR_OPEN_DELIM_RE.sub(r"\1", raw)
+    return _WHITESPACE_RE.sub(" ", raw).strip()
 
 
 def normalize_pmcid(raw_id: str) -> str:
@@ -214,28 +337,74 @@ def _extract_subjects(article_meta: ET.Element | None) -> tuple[str, ...]:
     return tuple(subjects)
 
 
-def _extract_block_paragraphs(container: ET.Element) -> list[str]:
-    paragraphs: list[str] = []
+def _extract_child_paragraphs(child: ET.Element) -> list[str]:
+    tag = local_name(child.tag)
+    if tag in _IGNORED_TAGS or tag in {"title", "label", "sec"}:
+        return []
+    if tag == "p":
+        text = _clean_inline_text(child)
+        return [text] if text else []
+    if tag == "list":
+        items: list[str] = []
+        for item in child:
+            if local_name(item.tag) == "list-item":
+                item_text = _clean_inline_text(item)
+                if item_text:
+                    items.append(f"- {item_text}")
+        return ["\n".join(items)] if items else []
+    if tag in {"disp-quote", "boxed-text", "statement"}:
+        nested: list[str] = []
+        for sub in child:
+            nested.extend(_extract_child_paragraphs(sub))
+        return nested
+    return []
+
+
+def _extract_ordered_container_sections(
+    container: ET.Element,
+    heading_for_direct: str,
+    child_parent_headings: list[str],
+    out: list[Section],
+    default_child_heading: str,
+) -> int:
+    """Extract sections from a container while preserving exact document reading order."""
+    dropped = 0
+    pending: list[str] = []
+
+    def _flush() -> None:
+        nonlocal dropped
+        if not pending:
+            return
+        text = "\n\n".join(pending)
+        pending.clear()
+        if is_boilerplate_heading(heading_for_direct) or is_supplementary_link_only_text(text):
+            dropped += 1
+            return
+        out.append(Section(heading=heading_for_direct, text=text))
+
     for child in container:
-        tag = local_name(child.tag)
-        if tag in _IGNORED_TAGS or tag in {"title", "label", "sec"}:
-            continue
-        if tag == "p":
-            text = _clean_inline_text(child)
-            if text:
-                paragraphs.append(text)
-        elif tag == "list":
-            items: list[str] = []
-            for item in child:
-                if local_name(item.tag) == "list-item":
-                    item_text = _clean_inline_text(item)
-                    if item_text:
-                        items.append(f"- {item_text}")
-            if items:
-                paragraphs.append("\n".join(items))
-        elif tag in {"disp-quote", "boxed-text", "statement"}:
-            paragraphs.extend(_extract_block_paragraphs(child))
-    return paragraphs
+        if local_name(child.tag) == "sec":
+            _flush()
+            dropped += _extract_sec_recursive(
+                child,
+                child_parent_headings,
+                out,
+                default_heading=default_child_heading,
+            )
+        else:
+            pending.extend(_extract_child_paragraphs(child))
+
+    _flush()
+    return dropped
+
+
+def _count_sections_in_subtree(sec_elem: ET.Element) -> int:
+    """Count leaf/direct sections inside a dropped boilerplate <sec> subtree."""
+    child_secs = find_children(sec_elem, "sec")
+    if not child_secs:
+        return 1
+    has_direct = any(_extract_child_paragraphs(child) for child in sec_elem)
+    return (1 if has_direct else 0) + sum(_count_sections_in_subtree(child) for child in child_secs)
 
 
 def _extract_sec_recursive(
@@ -243,26 +412,29 @@ def _extract_sec_recursive(
     parent_headings: list[str],
     out: list[Section],
     default_heading: str = "Section",
-) -> None:
+) -> int:
     title_elem = find_child(sec_elem, "title")
     raw_heading = _clean_inline_text(title_elem) if title_elem is not None else ""
+    if raw_heading and is_boilerplate_heading(raw_heading):
+        return _count_sections_in_subtree(sec_elem)
+
     headings = parent_headings + (
         [raw_heading] if raw_heading else ([] if parent_headings else [default_heading])
     )
     full_heading = " > ".join(headings)
+    return _extract_ordered_container_sections(
+        sec_elem,
+        heading_for_direct=full_heading,
+        child_parent_headings=headings,
+        out=out,
+        default_child_heading=default_heading,
+    )
 
-    paragraphs = _extract_block_paragraphs(sec_elem)
-    if paragraphs:
-        out.append(Section(heading=full_heading, text="\n\n".join(paragraphs)))
 
-    for child_sec in find_children(sec_elem, "sec"):
-        _extract_sec_recursive(child_sec, headings, out, default_heading=default_heading)
-
-
-def _extract_abstract_sections(article_meta: ET.Element | None) -> list[Section]:
+def _extract_abstract_sections(article_meta: ET.Element | None) -> tuple[list[Section], int]:
     abstracts = find_children(article_meta, "abstract")
     if not abstracts:
-        return []
+        return [], 0
 
     chosen = next(
         (
@@ -273,25 +445,29 @@ def _extract_abstract_sections(article_meta: ET.Element | None) -> list[Section]
         None,
     )
     if chosen is None:
-        return []
+        return [], 0
 
     sections: list[Section] = []
-    direct_paragraphs = _extract_block_paragraphs(chosen)
-    if direct_paragraphs:
-        sections.append(Section(heading="Abstract", text="\n\n".join(direct_paragraphs)))
-    for sec in find_children(chosen, "sec"):
-        _extract_sec_recursive(sec, ["Abstract"], sections, default_heading="Abstract")
-    return sections
+    dropped = _extract_ordered_container_sections(
+        chosen,
+        heading_for_direct="Abstract",
+        child_parent_headings=["Abstract"],
+        out=sections,
+        default_child_heading="Abstract",
+    )
+    return sections, dropped
 
 
-def _extract_body_sections(body: ET.Element) -> list[Section]:
+def _extract_body_sections(body: ET.Element) -> tuple[list[Section], int]:
     sections: list[Section] = []
-    direct_paragraphs = _extract_block_paragraphs(body)
-    if direct_paragraphs:
-        sections.append(Section(heading="Body", text="\n\n".join(direct_paragraphs)))
-    for sec in find_children(body, "sec"):
-        _extract_sec_recursive(sec, [], sections, default_heading="Body")
-    return sections
+    dropped = _extract_ordered_container_sections(
+        body,
+        heading_for_direct="Body",
+        child_parent_headings=[],
+        out=sections,
+        default_child_heading="Body",
+    )
+    return sections, dropped
 
 
 def parse_jats_xml(
@@ -302,8 +478,8 @@ def parse_jats_xml(
 ) -> ParseResult:
     """Parse a JATS XML article string into a verified DocumentRecord.
 
-    Drops reference lists (<back>, <ref-list>), figures, and tables.
-    Returns a ParseResult with skip_reason set if the article cannot be verified.
+    Drops reference lists (<back>, <ref-list>), inline <xref ref-type="bibr"> citations,
+    figures, tables, and boilerplate sections.
     """
     try:
         root = ET.fromstring(xml_content)
@@ -338,9 +514,22 @@ def parse_jats_xml(
     if not title:
         return ParseResult(record=None, skip_reason="missing_title", subjects=subjects)
 
-    sections = _extract_abstract_sections(article_meta) + _extract_body_sections(body)
+    abstract_sections, dropped_abs = _extract_abstract_sections(article_meta)
+    body_sections, dropped_body = _extract_body_sections(body)
+    sections = abstract_sections + body_sections
+    dropped_total = dropped_abs + dropped_body
+    if dropped_total > 0:
+        logger.info(
+            "Dropped boilerplate sections",
+            extra={"pmcid": pmcid, "dropped_boilerplate_sections": dropped_total},
+        )
     if not sections:
-        return ParseResult(record=None, skip_reason="empty_sections", subjects=subjects)
+        return ParseResult(
+            record=None,
+            skip_reason="empty_sections",
+            subjects=subjects,
+            dropped_boilerplate_sections=dropped_total,
+        )
 
     article_type = article.attrib.get("article-type")
     record = DocumentRecord(
@@ -355,6 +544,12 @@ def parse_jats_xml(
         license=license_info,
         article_url=f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/",
         inclusion_reason=inclusion_reason,
+        dropped_boilerplate_sections=dropped_total,
         sections=sections,
     )
-    return ParseResult(record=record, skip_reason=None, subjects=subjects)
+    return ParseResult(
+        record=record,
+        skip_reason=None,
+        subjects=subjects,
+        dropped_boilerplate_sections=dropped_total,
+    )

@@ -1,0 +1,5 @@
+name: fixed_512
+strategy: fixed
+max_tokens: 512
+overlap_tokens: 64
+prepend_header: true

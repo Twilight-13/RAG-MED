@@ -6,7 +6,12 @@ else
 	VENV_PYTHON := .venv/bin/python
 endif
 
-.PHONY: install lint test ingest-sample ingest-full corpus-report
+CONFIG ?= section_256
+INDEX ?= section_256
+K ?= 5
+MODE ?= hybrid
+
+.PHONY: install lint test ingest-sample ingest-full corpus-report build-index search
 
 install:
 	$(SYS_PYTHON) -c "import pathlib, venv; pathlib.Path('.venv').exists() or venv.create('.venv', with_pip=True)"
@@ -28,3 +33,9 @@ ingest-full:
 
 corpus-report:
 	"$(VENV_PYTHON)" -m evidence_desk report --config configs/medical.yaml
+
+build-index:
+	"$(VENV_PYTHON)" -m evidence_desk build-index --config "$(CONFIG)"
+
+search:
+	"$(VENV_PYTHON)" -m evidence_desk search --index "$(INDEX)" --query "$(Q)" --k $(K) --mode $(MODE)
