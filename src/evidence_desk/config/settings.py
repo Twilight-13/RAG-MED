@@ -60,6 +60,19 @@ class MedicalCorpusConfig(BaseModel):
     license_allowlist: list[str] = Field(default_factory=lambda: ["CC BY", "CC0"])
     max_articles: int = Field(default=400, ge=1)
     sample_articles: int = Field(default=20, ge=1)
+    min_words: int = Field(default=800, ge=0)
+    exclude_article_types: list[str] = Field(
+        default_factory=lambda: [
+            "correction",
+            "retraction",
+            "erratum",
+            "expression-of-concern",
+            "article-commentary",
+            "editorial",
+            "letter",
+            "news",
+        ]
+    )
     preferred_article_types: list[str] = Field(
         default_factory=lambda: [
             "review",
@@ -74,6 +87,7 @@ class MedicalCorpusConfig(BaseModel):
     output_dir: Path = Field(default=Path("data/medical"))
     cache_dir: Path = Field(default=Path("data/medical/cache/jats"))
     documents_path: Path = Field(default=Path("data/medical/documents.jsonl"))
+    corpus_manifest_path: Path = Field(default=Path("data/medical/corpus_manifest.json"))
     report_path: Path = Field(default=Path("docs/corpus_report.md"))
     eutils_base_url: str = Field(default="https://eutils.ncbi.nlm.nih.gov/entrez/eutils")
     request_timeout_seconds: float = Field(default=30.0, gt=0.0)

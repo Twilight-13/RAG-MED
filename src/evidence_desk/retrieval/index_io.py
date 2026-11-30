@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from evidence_desk.ingestion.corpus_manifest import assert_corpus_matches, compute_corpus_sha256
 from evidence_desk.ingestion.report import load_documents
 from evidence_desk.retrieval.bm25_index import BM25Index
 from evidence_desk.retrieval.chunking import (
@@ -53,19 +54,27 @@ class SearchResult:
     timings_ms: dict[str, float]
 
 
-def _get_git_sha() -> str:
+def _get_git_info() -> tuple[str, bool]:
     try:
-        proc = subprocess.run(
+        sha_proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
             check=True,
             timeout=5,
         )
-        sha = proc.stdout.strip()
-        return sha or "unknown"
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        sha = sha_proc.stdout.strip() or "unknown"
+        dirty = bool(status_proc.stdout.strip())
+        return sha, dirty
     except Exception:
-        return "unknown"
+        return "unknown", False
 
 
 def _package_versions() -> dict[str, str]:
@@ -124,6 +133,15 @@ def build_index(
 
     active_embedder = embedder or FastEmbedder(model_name=model_name)
     docs = load_documents(documents_path)
+    _, corpus_sha256 = compute_corpus_sha256(documents_path)
+    corpus_manifest_file = documents_path.parent / "corpus_manifest.json"
+    if corpus_manifest_file.exists():
+        expected_sha = json.loads(corpus_manifest_file.read_text(encoding="utf-8")).get(
+            "corpus_sha256"
+        )
+        if expected_sha:
+            assert_corpus_matches(expected_sha, documents_path=documents_path)
+    git_sha, git_dirty = _get_git_info()
 
     chunk_start = time.perf_counter()
     chunks = chunk_corpus(docs, chunking_config, token_counter=active_embedder)
@@ -170,7 +188,9 @@ def build_index(
         "passage_prefix": active_embedder.passage_prefix,
         "rrf_k_default": rrf_k,
         "library_versions": _package_versions(),
-        "git_sha": _get_git_sha(),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "corpus_sha256": corpus_sha256,
         "doc_count": len(docs),
         "chunk_count": len(chunks),
         "build_seconds": round(build_seconds, 4),

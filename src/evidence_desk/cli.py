@@ -6,9 +6,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
+from evidence_desk.eval import export_review_csv, finalize_eval_set, generate_eval_candidates
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
+from evidence_desk.llm import LLMClient, load_llm_config
 from evidence_desk.retrieval import (
     DEFAULT_EMBED_MODEL,
+    FastEmbedder,
     build_index,
     load_chunking_config,
     search_index,
@@ -121,6 +124,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for RRF constant k (default: manifest value).",
     )
+
+    ev_gen = subparsers.add_parser(
+        "eval-generate",
+        help="Generate stratified eval candidates from the frozen corpus.",
+    )
+    ev_gen.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_gen.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+    ev_gen.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
+    ev_gen.add_argument("--out", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_gen.add_argument("--seed", type=int, default=42)
+    ev_gen.add_argument("--bypass-cache", action="store_true")
+
+    ev_rev = subparsers.add_parser(
+        "eval-review-sheet",
+        help="Export eval/candidates.jsonl to eval/review/review.csv (UTF-8-SIG).",
+    )
+    ev_rev.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_rev.add_argument("--out", type=Path, default=Path("eval/review/review.csv"))
+
+    ev_fin = subparsers.add_parser(
+        "eval-finalize",
+        help="Finalize reviewed eval sheet into stratified dev/test splits.",
+    )
+    ev_fin.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_fin.add_argument("--review-csv", type=Path, default=Path("eval/review/review.csv"))
+    ev_fin.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_fin.add_argument("--out-dir", type=Path, default=Path("eval"))
+    ev_fin.add_argument("--seed", type=int, default=42)
     return parser
 
 
@@ -224,6 +255,56 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Latencies (ms): load={timings['load_ms']} embed={timings['embed_ms']} "
             f"dense={timings['dense_ms']} bm25={timings['bm25_ms']} "
             f"fusion={timings['fusion_ms']} total={timings['total_ms']}"
+        )
+        return 0
+
+    if args.command == "eval-generate":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        llm_cfg = load_llm_config(args.llm_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        embedder = FastEmbedder(model_name=DEFAULT_EMBED_MODEL)
+        with LLMClient(llm_cfg) as llm_client:
+            summary = generate_eval_candidates(
+                documents_path=corpus_cfg.documents_path,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                index_dir=args.index,
+                out_path=args.out,
+                llm_client=llm_client,
+                embedder=embedder,
+                seed=args.seed,
+                bypass_cache=args.bypass_cache,
+            )
+        print(
+            f"[run_id={run_id}] Wrote candidates to {summary.output_path} | "
+            f"counts={summary.counts_by_type} quote_drops={summary.quote_drops}/"
+            f"{summary.quote_attempts} ({summary.quote_drop_rate:.2%}) "
+            f"dedupe_drops={summary.dedupe_drops}"
+        )
+        return 0
+
+    if args.command == "eval-review-sheet":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        csv_path = export_review_csv(args.candidates, args.out)
+        print(f"[run_id={run_id}] Wrote review sheet to {csv_path}")
+        return 0
+
+    if args.command == "eval-finalize":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        manifest = finalize_eval_set(
+            review_csv_path=args.review_csv,
+            candidates_path=args.candidates,
+            documents_path=corpus_cfg.documents_path,
+            corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+            out_dir=args.out_dir,
+            seed=args.seed,
+        )
+        print(
+            f"[run_id={run_id}] Finalized eval splits at {args.out_dir} | "
+            f"splits={manifest['counts_by_split']} types={manifest['counts_by_type']}"
         )
         return 0
 

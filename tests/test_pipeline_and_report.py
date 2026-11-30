@@ -105,9 +105,11 @@ def test_pipeline_retries_caches_filters_and_generates_report(tmp_path: Path) ->
     cfg = MedicalCorpusConfig(
         topic="Synthetic Disease",
         max_articles=10,
+        min_words=0,
         output_dir=tmp_path / "data",
         cache_dir=tmp_path / "data" / "cache",
         documents_path=tmp_path / "data" / "documents.jsonl",
+        corpus_manifest_path=tmp_path / "data" / "corpus_manifest.json",
         report_path=tmp_path / "docs" / "corpus_report.md",
         max_retries=2,
         batch_size=10,
@@ -192,3 +194,56 @@ def test_cli_report_runs_offline(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "Document count:** 1" in report_path.read_text(encoding="utf-8")
     stdout = capsys.readouterr().out
     assert "Generated corpus report" in stdout
+
+
+def test_corpus_manifest_hash_and_assert_corpus_matches(tmp_path: Path) -> None:
+    from evidence_desk.ingestion.corpus_manifest import (
+        CorpusMismatchError,
+        assert_corpus_matches,
+        compute_corpus_sha256,
+        write_corpus_manifest,
+    )
+
+    docs_path = tmp_path / "documents.jsonl"
+    manifest_path = tmp_path / "corpus_manifest.json"
+    rec_a = {
+        "pmcid": "PMC2",
+        "title": "Doc Two",
+        "authors": [],
+        "license": {"type": "CC BY", "url": "https://creativecommons.org/licenses/by/4.0/"},
+        "article_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC2/",
+        "inclusion_reason": "test",
+        "sections": [{"heading": "Body", "text": "Text two."}],
+    }
+    rec_b = {
+        "pmcid": "PMC1",
+        "title": "Doc One",
+        "authors": [],
+        "license": {"type": "CC BY", "url": "https://creativecommons.org/licenses/by/4.0/"},
+        "article_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC1/",
+        "inclusion_reason": "test",
+        "sections": [{"heading": "Body", "text": "Text one."}],
+    }
+    docs_path.write_text(json.dumps(rec_a) + "\n" + json.dumps(rec_b) + "\n", encoding="utf-8")
+    manifest = write_corpus_manifest(
+        docs_path,
+        manifest_path,
+        excluded_by_reason={"below_min_words": 2},
+        topic="Test",
+        min_words=800,
+        exclude_article_types=["correction"],
+        license_allowlist=["CC BY"],
+    )
+    assert manifest["doc_count"] == 2
+    assert assert_corpus_matches(manifest["corpus_sha256"], docs_path) == manifest["corpus_sha256"]
+
+    # Reordered by pmcid produces the identical SHA-256
+    docs_path.write_text(json.dumps(rec_b) + "\n" + json.dumps(rec_a) + "\n", encoding="utf-8")
+    _, reordered_sha = compute_corpus_sha256(docs_path)
+    assert reordered_sha == manifest["corpus_sha256"]
+
+    # Content modification raises CorpusMismatchError
+    rec_b["title"] = "Tampered Doc One"
+    docs_path.write_text(json.dumps(rec_b) + "\n" + json.dumps(rec_a) + "\n", encoding="utf-8")
+    with pytest.raises(CorpusMismatchError):
+        assert_corpus_matches(manifest["corpus_sha256"], docs_path)

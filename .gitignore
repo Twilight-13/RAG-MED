@@ -5,6 +5,7 @@
 
 # Corpus data & downloaded caches
 data/
+logs/
 
 # Python environments & caches
 .venv/

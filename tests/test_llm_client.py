@@ -1,0 +1,288 @@
+"""Offline unit tests for the OpenAI-compatible LLM client layer."""
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from evidence_desk.llm import (
+    LLMClient,
+    LLMConfig,
+    LLMError,
+    LLMJSONValidationError,
+    ProviderRateLimiter,
+    load_llm_config,
+)
+
+
+class _ToySchema(BaseModel):
+    answer: str
+    score: int
+
+
+def _make_test_config(tmp_path: Path, *, max_retries: int = 2) -> LLMConfig:
+    cfg = load_llm_config(Path("configs/llm.yaml"))
+    cfg.cache_dir = tmp_path / "llm_cache"
+    cfg.calls_log_path = tmp_path / "logs" / "llm_calls.jsonl"
+    cfg.providers["gemini"].max_retries = max_retries
+    cfg.providers["groq"].max_retries = max_retries
+    cfg.providers["gemini"].rpm = 100
+    cfg.providers["groq"].rpm = 100
+    cfg.providers["gemini"].rpd = 100
+    cfg.providers["groq"].rpd = 100
+    return cfg
+
+
+def _ok_body(content: str, prompt_tok: int = 10, comp_tok: int = 5) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+        "usage": {
+            "prompt_tokens": prompt_tok,
+            "completion_tokens": comp_tok,
+            "total_tokens": prompt_tok + comp_tok,
+        },
+    }
+
+
+def test_llm_config_rejects_third_provider(tmp_path: Path) -> None:
+    bad_yaml = tmp_path / "bad_llm.yaml"
+    bad_yaml.write_text(
+        """
+providers:
+  openrouter:
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    rpm: 10
+    rpd: 100
+roles:
+  question_gen:
+    primary:
+      provider: "openrouter"
+      model: "foo"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        load_llm_config(bad_yaml)
+
+
+def test_role_chain_selection_and_pinned_vs_failover(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=0)
+    seen_hosts: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(f"{request.url.host}{request.url.path}")
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(503, text="overloaded")
+        return httpx.Response(200, json=_ok_body("groq fallback ok"))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=lambda _: None,
+        )
+        # Pinned mode (allow_failover=False) must NOT fail over to Groq
+        with pytest.raises(LLMError):
+            client.chat("answerer", [{"role": "user", "content": "hi"}], allow_failover=False)
+        assert seen_hosts == ["generativelanguage.googleapis.com/v1beta/openai/chat/completions"]
+
+        # Demo mode (allow_failover=True) fails over from Gemini to Groq
+        resp = client.chat("answerer", [{"role": "user", "content": "hi"}], allow_failover=True)
+        assert resp.provider == "groq"
+        assert resp.model == cfg.roles["answerer"].fallbacks[0].model
+        assert resp.failover_used is True
+        assert resp.failover_count == 1
+        assert seen_hosts[-1] == "api.groq.com/openai/v1/chat/completions"
+
+        # Judge role targets Groq primary directly
+        judge_resp = client.chat("judge", [{"role": "user", "content": "check"}])
+        assert judge_resp.provider == "groq"
+        assert judge_resp.model == cfg.roles["judge"].primary.model
+        assert judge_resp.failover_used is False
+
+
+def test_retry_after_and_cache_hit_with_bypass(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=2)
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "2.5"}, text="slow down")
+        return httpx.Response(200, json=_ok_body("cached hello", prompt_tok=12, comp_tok=4))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=sleeps.append,
+        )
+        r1 = client.chat("question_gen", [{"role": "user", "content": "ping"}])
+        assert r1.content == "cached hello"
+        assert r1.cached is False
+        assert sleeps == [2.5]
+        assert attempts["count"] == 2
+
+        # Second identical call hits disk cache
+        r2 = client.chat("question_gen", [{"role": "user", "content": "ping"}])
+        assert r2.cached is True
+        assert r2.content == "cached hello"
+        assert attempts["count"] == 2
+
+        # bypass_cache=True forces live network call
+        r3 = client.chat("question_gen", [{"role": "user", "content": "ping"}], bypass_cache=True)
+        assert r3.cached is False
+        assert attempts["count"] == 3
+
+    log_lines = cfg.calls_log_path.read_text(encoding="utf-8").strip().splitlines()
+    parsed_logs = [json.loads(line) for line in log_lines]
+    assert len(parsed_logs) == 4  # 429 attempt + success + cache hit + bypass call
+    assert parsed_logs[2]["cached"] is True
+
+
+def test_gemini_rpm_vs_daily_429_classification(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=2)
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    rpm_429 = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "message": (
+                    "You exceeded your current quota, please check your plan and billing details. "
+                    "Generate content requests per minute limit exceeded on Free Tier.\n"
+                    "Please retry in 12.0s."
+                ),
+                "details": [
+                    {
+                        "violations": [
+                            {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}
+                        ]
+                    },
+                    {"retryDelay": "12s"},
+                ],
+            }
+        }
+    )
+    daily_429 = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota.",
+                "details": [
+                    {
+                        "violations": [
+                            {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}
+                        ]
+                    }
+                ],
+            }
+        }
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, text=rpm_429)
+        if calls["n"] == 2:
+            return httpx.Response(200, json=_ok_body("rpm recovered"))
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(429, text=daily_429)
+        return httpx.Response(200, json=_ok_body("groq after daily exhaustion"))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=sleeps.append,
+        )
+        r_rpm = client.chat("question_gen", [{"role": "user", "content": "test rpm"}])
+        assert r_rpm.content == "rpm recovered"
+        assert sleeps == [12.5]
+
+        # Daily quota error must not waste retries and must failover to Groq in live mode
+        r_day = client.chat(
+            "answerer", [{"role": "user", "content": "test daily"}], allow_failover=True
+        )
+        assert r_day.provider == "groq"
+        assert r_day.content == "groq after daily exhaustion"
+        assert calls["n"] == 4
+
+
+def test_rate_limiter_enforces_rpm_and_rpd() -> None:
+    now = {"t": 100.0}
+    slept: list[float] = []
+
+    def _sleep(sec: float) -> None:
+        slept.append(sec)
+        now["t"] += sec
+
+    limiter = ProviderRateLimiter(
+        clock=lambda: now["t"],
+        sleep_fn=_sleep,
+        day_fn=lambda: "2026-11-30",
+    )
+    limiter.acquire("groq", rpm=2, rpd=3, tpm=10_000, estimated_tokens=100)
+    limiter.acquire("groq", rpm=2, rpd=3, tpm=10_000, estimated_tokens=100)
+    assert slept == []
+
+    # 3rd request within 60s must sleep until window rolls past 100.0 + 60.0
+    limiter.acquire("groq", rpm=2, rpd=3, tpm=10_000, estimated_tokens=100)
+    assert len(slept) == 1
+    assert slept[0] >= 60.0
+
+    # 4th request hits RPD=3 cap
+    with pytest.raises(Exception, match="daily request cap"):
+        limiter.acquire("groq", rpm=2, rpd=3, tpm=10_000, estimated_tokens=100)
+
+
+def test_complete_json_repairs_invalid_output_once(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=0)
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Missing required integer 'score'
+            return httpx.Response(200, json=_ok_body('{"answer": "ok"}'))
+        if calls["n"] == 2:
+            return httpx.Response(
+                200, json=_ok_body('```json\n{"answer": "fixed", "score": 5}\n```')
+            )
+        return httpx.Response(200, json=_ok_body("not-json"))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=lambda _: None,
+        )
+        obj, resp = client.complete_json(
+            "question_gen",
+            [{"role": "user", "content": "emit json"}],
+            _ToySchema,
+        )
+        assert obj == _ToySchema(answer="fixed", score=5)
+        assert calls["n"] == 2
+        assert resp.provider == "gemini"
+
+        # If repair also fails, raises LLMJSONValidationError
+        calls["n"] = 2
+        with pytest.raises(LLMJSONValidationError):
+            client.complete_json(
+                "question_gen",
+                [{"role": "user", "content": "emit bad json"}],
+                _ToySchema,
+                bypass_cache=True,
+            )

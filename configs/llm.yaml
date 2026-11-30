@@ -1,0 +1,70 @@
+# LLM provider and role configuration (free-tier OpenAI-compatible HTTP endpoints only)
+# Only `gemini` (Google AI Studio) and `groq` are permitted.
+providers:
+  gemini:
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    api_key_env: "GEMINI_API_KEY"
+    # Official Gemini Rate Limits docs defer per-model limits to the AI Studio console.
+    # Live 429 QuotaFailure responses on 2026-11-30 showed:
+    # - gemini-3-flash-preview: 5 RPM, 20 RPD (insufficient daily cap for ~100-call runs)
+    # - gemini-3.5-flash-lite: 15 RPM, >20 RPD verified
+    # Configure conservative 12 RPM default below to avoid 429 bursts.
+    rpm: 12
+    rpd: 250
+    tpm: 250000
+    timeout_seconds: 60.0
+    max_retries: 4
+
+  groq:
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    # Official Groq Free Plan limits for openai/gpt-oss-120b: 30 RPM, 1K RPD, 8K TPM, 200K TPD.
+    rpm: 25
+    rpd: 950
+    tpm: 7500
+    timeout_seconds: 60.0
+    max_retries: 4
+
+roles:
+  # Strongest available Gemini free model with >20 RPD and reliable <1s latency (verified 2026-11-30):
+  # gemini-3-flash-preview has 20 RPD Free Tier cap; 3.5/3.6/3.7-flash hit >20-45s ReadTimeouts
+  question_gen:
+    primary:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+      temperature: 0.2
+      max_tokens: 1024
+    fallbacks:
+      - provider: "gemini"
+        model: "gemini-3.1-flash-lite"
+        temperature: 0.2
+        max_tokens: 1024
+
+  # Groq-hosted production model from a different family (OpenAI GPT-OSS) than Gemini answerer
+  judge:
+    primary:
+      provider: "groq"
+      model: "openai/gpt-oss-120b"
+      temperature: 0.0
+      max_tokens: 1024
+    fallbacks:
+      - provider: "groq"
+        model: "qwen/qwen3.8-27b"
+        temperature: 0.0
+        max_tokens: 1024
+
+  # Answerer chain: Gemini primary, Groq fallback (failover used ONLY in live demo mode)
+  answerer:
+    primary:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+      temperature: 0.1
+      max_tokens: 1024
+    fallbacks:
+      - provider: "groq"
+        model: "openai/gpt-oss-120b"
+        temperature: 0.1
+        max_tokens: 1024
+
+cache_dir: "data/cache/llm"
+calls_log_path: "logs/llm_calls.jsonl"

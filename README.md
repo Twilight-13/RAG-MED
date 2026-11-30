@@ -9,10 +9,11 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 - All indexed medical papers are verified directly from each article's JATS XML `<permissions>` block to carry **CC BY** or **CC0** licenses only (NC, ND, SA, and unclear licenses are skipped).
 - **Attribution requirement:** Every retrieved evidence snippet and generated answer must display the paper's **author (`First Author et al.`), title, journal, year, and license (type + URL)** alongside the article URL.
 
-## Current Scope (Steps 1–2: Ingestion, Chunking, Embeddings & Retrieval Baseline)
+## Current Scope (Steps 1–3: Ingestion, Retrieval Baseline, LLM Layer & Eval Prep)
 
 - **Step 1 (Ingestion & Reporting):** Official-API PMC Open Access JATS XML retrieval via NCBI E-Utilities (`ESearch`, `ESummary`, `EFetch`), strict XML-level license verification, citation/boilerplate/figure/table removal, deterministic `canonical_text`, and corpus reporting ([docs/data_sources.md](docs/data_sources.md), [docs/corpus_report.md](docs/corpus_report.md)).
 - **Step 2 (Chunking & Retrieval Baseline):** Parameterised chunkers (`fixed`, `section`) under `configs/chunking/`, CPU ONNX embeddings via `fastembed` (`BAAI/bge-small-en-v1.5`), exact NumPy cosine similarity index, `rank-bm25` lexical index, and Reciprocal Rank Fusion (`k=60`) hybrid search.
+- **Step 3 (Corpus Freeze, LLM Layer & Eval Candidates):** Frozen 400-document corpus (`data/medical/corpus_manifest.json` + `assert_corpus_matches()`), OpenAI-compatible `httpx` LLM layer for Gemini AI Studio and Groq, and stratified evaluation candidate generation + human review workflow ([docs/llm_providers.md](docs/llm_providers.md), [docs/eval_protocol.md](docs/eval_protocol.md)).
 
 ## How Retrieval Works
 
@@ -27,9 +28,25 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 3. **Exact NumPy vector index (no FAISS yet):** Dense vectors are stored as L2-normalized `float32` arrays (`embeddings.npy`). At our corpus scale (up to 400 articles, tens of thousands of chunks), exact NumPy dot-product search executes in a few milliseconds with zero approximation error and avoids extra native C++ dependency issues on Windows/CI. `float16` quantization or ANN indexes (e.g., FAISS/HNSW) are deferred to scaling experiments.
 4. **Lexical BM25 & Hybrid RRF:** `BM25Okapi` (`rank-bm25`) indexes lowercase alphanumeric tokens (`[a-z0-9]+`). Hybrid mode fuses top candidates from dense and BM25 using Reciprocal Rank Fusion: `sum(1 / (k + rank))` with `k=60`.
 
+## LLM Client Layer
+
+- Uses `httpx` directly against OpenAI-compatible `/chat/completions` endpoints for **Gemini API (Google AI Studio)** and **Groq** only (zero heavy provider SDKs; \$0 free-tier usage). See [docs/llm_providers.md](docs/llm_providers.md) for verified model IDs, base URLs, and rate limits.
+- **Role separation:** `question_gen` uses the strongest reliably available free Gemini model with sufficient daily quota (`gemini-3.5-flash-lite`), `judge` uses a Groq-hosted model from a different family (`openai/gpt-oss-120b`), and `answerer` uses Gemini primary with Groq fallback.
+- **Pinning vs. failover:** Eval and experiment runs pin the model (`allow_failover=False`) and record exact `provider`/`model`; failover is reserved for live demo mode (`allow_failover=True`).
+- **Safety & reliability:** Per-provider RPM/TPM/RPD rate limiting, `Retry-After`-aware exponential backoff, one-shot JSON schema repair, SHA-256 on-disk response caching (`data/cache/llm/`, bypassable for latency benchmarks), and JSONL call telemetry (`logs/llm_calls.jsonl`).
+
+## Evaluation Protocol & Workflow
+
+See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
+- **Categories & minimums:** `single_doc` (50), `multi_doc` (10), `unanswerable_adjacent` (10), and `advice_seeking` (10), split deterministically into frozen `dev` (30) and `test` (50) sets bound to `corpus_sha256`.
+- **Workflow:**
+  1. `make eval-generate` -> samples stratified 150–350 word passages, verifies verbatim evidence quotes in `canonical_text`, cross-checks unanswerable candidates via top-10 dense + BM25 + cross-family judge, deduplicates (`cosine > 0.92`), and writes `eval/candidates.jsonl`.
+  2. `make eval-review-sheet` -> exports `eval/review/review.csv` (`utf-8-sig` for Excel) for human `keep` / `edit` / `drop` review.
+  3. `make eval-finalize` -> applies reviewer edits, re-verifies quotes and gold spans, validates protocol minimums, and writes `eval/dev.jsonl`, `eval/test.jsonl`, and `eval/eval_manifest.json`.
+
 ## Quick Start
 
-1. Copy `.env.example` to `.env` and fill in `NCBI_EMAIL` (and optionally `NCBI_API_KEY`).
+1. Copy `.env.example` to `.env` and fill in `NCBI_EMAIL`, `GEMINI_API_KEY`, and `GROQ_API_KEY` (`NCBI_API_KEY` is optional).
 2. Install dependencies, lint, and run offline tests:
    ```bash
    make install
@@ -47,4 +64,11 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
    make build-index CONFIG=section_256
    make build-index CONFIG=fixed_256
    make search Q="How accurate is transcranial sonography in telling Parkinson's disease from essential tremor?" K=3 MODE=hybrid INDEX=section_256
+   ```
+5. Generate, review, and finalize evaluation datasets:
+   ```bash
+   make eval-generate
+   make eval-review-sheet
+   # Edit eval/review/review.csv (`status` = keep | edit | drop), then:
+   make eval-finalize
    ```

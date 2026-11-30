@@ -1,0 +1,540 @@
+"""OpenAI-compatible httpx LLM client with caching, rate limiting, failover, and JSON repair."""
+
+import json
+import os
+import random
+import re
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from evidence_desk.llm.cache import LLMCache, compute_cache_key
+from evidence_desk.llm.config import (
+    AllowedProvider,
+    AllowedRole,
+    LLMConfig,
+    LLMKeySettings,
+    ModelTarget,
+    ProviderConfig,
+)
+from evidence_desk.llm.rate_limit import ProviderRateLimiter, QuotaExhaustedError
+from evidence_desk.utils.logging import get_logger, get_run_id
+
+logger = get_logger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
+
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_GEMINI_RETRY_IN_RE = re.compile(
+    r"(?:Please retry in\s+|\"retryDelay\"\s*:\s*\")([0-9]+(?:\.[0-9]+)?)s",
+    re.IGNORECASE,
+)
+
+
+class LLMError(RuntimeError):
+    """Raised when an LLM request fails permanently across allowed targets."""
+
+
+class LLMJSONValidationError(LLMError):
+    """Raised when structured JSON output fails schema validation even after repair."""
+
+
+class LLMResponse(BaseModel):
+    """Normalized LLM chat completion result with quota/telemetry metadata."""
+
+    content: str
+    provider: str
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    latency_ms: float
+    cached: bool
+    failover_count: int = 0
+    failover_used: bool = False
+    error: str | None = None
+
+
+def _strip_json_fences(text: str) -> str:
+    stripped = text.strip()
+    match = _FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _is_hard_quota_error(status_code: int, body: str) -> bool:
+    if status_code != 429:
+        return False
+    lowered = body.lower()
+    if "limit: 0" in lowered or '"quotavalue": "0"' in lowered:
+        return True
+    if any(
+        rpm_marker in lowered
+        for rpm_marker in (
+            "perminute",
+            "per minute",
+            "requests per minute",
+            "tokens per minute",
+        )
+    ):
+        return False
+    return any(
+        marker in lowered
+        for marker in (
+            "perday",
+            "per day",
+            "requests per day",
+            "tokens per day",
+            "daily limit",
+            "daily quota",
+            "rpd",
+            "tpd",
+        )
+    )
+
+
+class LLMClient:
+    """OpenAI-compatible chat client supporting Gemini AI Studio and Groq over httpx."""
+
+    def __init__(
+        self,
+        config: LLMConfig,
+        *,
+        api_keys: dict[AllowedProvider, str] | None = None,
+        http_client: httpx.Client | None = None,
+        rate_limiter: ProviderRateLimiter | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self.config = config
+        self._cache = LLMCache(config.cache_dir)
+        self._limiter = rate_limiter or ProviderRateLimiter(sleep_fn=sleep_fn)
+        self._sleep = sleep_fn
+        self._clock = clock
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(timeout=60.0)
+
+        if api_keys is not None:
+            self._api_keys: dict[str, str] = {k: v for k, v in api_keys.items() if v}
+        else:
+            key_settings = LLMKeySettings()
+            self._api_keys = {}
+            if key_settings.gemini_api_key:
+                self._api_keys["gemini"] = key_settings.gemini_api_key
+            if key_settings.groq_api_key:
+                self._api_keys["groq"] = key_settings.groq_api_key
+
+        self._seed_daily_counts_from_log()
+
+    def __enter__(self) -> "LLMClient":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _seed_daily_counts_from_log(self) -> None:
+        log_path = self.config.calls_log_path
+        if not log_path.exists():
+            return
+        today = datetime.now(tz=UTC).date().isoformat()
+        counts: dict[str, int] = {}
+        try:
+            with log_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        row = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    ts = str(row.get("ts", ""))
+                    err = row.get("error")
+                    counted_request = err is None or str(err).startswith("HTTP ")
+                    if ts.startswith(today) and not row.get("cached", False) and counted_request:
+                        prov = str(row.get("provider", ""))
+                        if prov:
+                            counts[prov] = counts.get(prov, 0) + 1
+        except OSError:
+            return
+        for prov, count in counts.items():
+            self._limiter.seed_daily_count(prov, count)
+
+    def _resolve_api_key(self, provider: AllowedProvider, prov_cfg: ProviderConfig) -> str:
+        key = self._api_keys.get(provider) or os.environ.get(prov_cfg.api_key_env, "").strip()
+        if not key:
+            raise LLMError(
+                f"Missing API key for provider '{provider}'; set {prov_cfg.api_key_env} in .env"
+            )
+        return key
+
+    def _append_call_log(
+        self,
+        *,
+        role: str,
+        provider: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        latency_ms: float,
+        cached: bool,
+        failover_count: int,
+        failover_used: bool,
+        error: str | None,
+    ) -> None:
+        log_path: Path = self.config.calls_log_path
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+            "run_id": get_run_id(),
+            "role": role,
+            "provider": provider,
+            "model": model,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "latency_ms": round(latency_ms, 2),
+            "cached": cached,
+            "failover_count": failover_count,
+            "failover_used": failover_used,
+            "error": error,
+        }
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _backoff_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    return max(0.1, float(retry_after))
+                except ValueError:
+                    pass
+            match = _GEMINI_RETRY_IN_RE.search(response.text)
+            if match:
+                try:
+                    return min(90.0, max(0.5, float(match.group(1)) + 0.5))
+                except ValueError:
+                    pass
+        return min(30.0, 1.0 * (2**attempt)) + random.uniform(0.05, 0.25)
+
+    def _estimate_request_tokens(self, messages: list[dict[str, str]], max_tokens: int) -> int:
+        chars = sum(len(m.get("content", "")) for m in messages)
+        return max(1, (chars // 4) + min(max_tokens, 512))
+
+    def _invoke_target(
+        self,
+        *,
+        role: str,
+        target: ModelTarget,
+        messages: list[dict[str, str]],
+        params: dict[str, Any],
+        failover_count: int,
+        bypass_cache: bool,
+    ) -> LLMResponse:
+        cache_key = compute_cache_key(target.provider, target.model, messages, params)
+        if not bypass_cache:
+            cached_payload = self._cache.get(cache_key)
+            if cached_payload is not None:
+                resp = LLMResponse(
+                    content=str(cached_payload["content"]),
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=int(cached_payload.get("prompt_tokens", 0)),
+                    completion_tokens=int(cached_payload.get("completion_tokens", 0)),
+                    total_tokens=int(cached_payload.get("total_tokens", 0)),
+                    latency_ms=0.0,
+                    cached=True,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=None,
+                )
+                self._append_call_log(
+                    role=role,
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=resp.prompt_tokens,
+                    completion_tokens=resp.completion_tokens,
+                    latency_ms=0.0,
+                    cached=True,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=None,
+                )
+                return resp
+
+        prov_cfg = self.config.providers[target.provider]
+        api_key = self._resolve_api_key(target.provider, prov_cfg)
+        url = f"{prov_cfg.base_url.rstrip('/')}/chat/completions"
+        body: dict[str, Any] = {
+            "model": target.model,
+            "messages": messages,
+            **params,
+        }
+        est_tokens = self._estimate_request_tokens(messages, int(params.get("max_tokens", 512)))
+
+        last_err = "unknown error"
+        for attempt in range(prov_cfg.max_retries + 1):
+            t0 = self._clock()
+            try:
+                self._limiter.acquire(
+                    target.provider,
+                    rpm=prov_cfg.rpm,
+                    rpd=prov_cfg.rpd,
+                    tpm=prov_cfg.tpm,
+                    estimated_tokens=est_tokens,
+                )
+                response = self._client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=prov_cfg.timeout_seconds,
+                )
+            except QuotaExhaustedError as exc:
+                latency_ms = (self._clock() - t0) * 1000.0
+                self._append_call_log(
+                    role=role,
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    latency_ms=latency_ms,
+                    cached=False,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=str(exc),
+                )
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                latency_ms = (self._clock() - t0) * 1000.0
+                last_err = f"{type(exc).__name__}: {exc}"
+                self._append_call_log(
+                    role=role,
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    latency_ms=latency_ms,
+                    cached=False,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=last_err,
+                )
+                if attempt >= prov_cfg.max_retries:
+                    raise LLMError(last_err) from exc
+                self._sleep(self._backoff_delay(attempt))
+                continue
+
+            latency_ms = (self._clock() - t0) * 1000.0
+            if response.status_code in _RETRYABLE_HTTP_CODES:
+                last_err = f"HTTP {response.status_code}: {response.text[:240]}"
+                self._append_call_log(
+                    role=role,
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    latency_ms=latency_ms,
+                    cached=False,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=last_err,
+                )
+                if _is_hard_quota_error(response.status_code, response.text):
+                    self._limiter.mark_exhausted(target.provider, prov_cfg.rpd)
+                    raise QuotaExhaustedError(last_err)
+                if attempt >= prov_cfg.max_retries:
+                    raise LLMError(last_err)
+                self._sleep(self._backoff_delay(attempt, response))
+                continue
+
+            if response.status_code >= 400:
+                last_err = f"HTTP {response.status_code}: {response.text[:300]}"
+                self._append_call_log(
+                    role=role,
+                    provider=target.provider,
+                    model=target.model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    latency_ms=latency_ms,
+                    cached=False,
+                    failover_count=failover_count,
+                    failover_used=failover_count > 0,
+                    error=last_err,
+                )
+                raise LLMError(last_err)
+
+            data = response.json()
+            choices = data.get("choices") or []
+            if not choices:
+                last_err = f"No choices in response: {response.text[:200]}"
+                raise LLMError(last_err)
+            message = choices[0].get("message") or {}
+            content = str(message.get("content") or "")
+            usage = data.get("usage") or {}
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
+            total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+            self._limiter.record_actual_tokens(target.provider, total_tokens, est_tokens)
+
+            if not bypass_cache:
+                self._cache.put(
+                    cache_key,
+                    {
+                        "content": content,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                        "finish_reason": choices[0].get("finish_reason"),
+                    },
+                )
+
+            self._append_call_log(
+                role=role,
+                provider=target.provider,
+                model=target.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_ms=latency_ms,
+                cached=False,
+                failover_count=failover_count,
+                failover_used=failover_count > 0,
+                error=None,
+            )
+            return LLMResponse(
+                content=content,
+                provider=target.provider,
+                model=target.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                latency_ms=round(latency_ms, 2),
+                cached=False,
+                failover_count=failover_count,
+                failover_used=failover_count > 0,
+                error=None,
+            )
+
+        raise LLMError(last_err)
+
+    def chat(
+        self,
+        role: AllowedRole,
+        messages: list[dict[str, str]],
+        *,
+        allow_failover: bool = False,
+        bypass_cache: bool = False,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Execute a chat completion for a configured role with optional failover."""
+        if role not in self.config.roles:
+            raise ValueError(f"Unknown LLM role: {role}")
+        chain = self.config.roles[role]
+        targets = [chain.primary] + (list(chain.fallbacks) if allow_failover else [])
+
+        errors: list[str] = []
+        for idx, target in enumerate(targets):
+            params: dict[str, Any] = {
+                "temperature": target.temperature if temperature is None else temperature,
+                "max_tokens": target.max_tokens if max_tokens is None else max_tokens,
+            }
+            if target.reasoning_effort:
+                params["reasoning_effort"] = target.reasoning_effort
+            if response_format is not None:
+                params["response_format"] = response_format
+
+            try:
+                return self._invoke_target(
+                    role=role,
+                    target=target,
+                    messages=messages,
+                    params=params,
+                    failover_count=idx,
+                    bypass_cache=bypass_cache,
+                )
+            except LLMError as exc:
+                errors.append(f"{target.provider}/{target.model}: {exc}")
+            except QuotaExhaustedError as exc:
+                errors.append(f"{target.provider}/{target.model}: {exc}")
+
+            if idx + 1 < len(targets):
+                logger.warning(
+                    "LLM target failed; failing over",
+                    extra={"role": role, "from_model": target.model, "failover_count": idx + 1},
+                )
+
+        raise LLMError(f"All LLM targets failed for role '{role}': {' | '.join(errors)}")
+
+    def complete_json(
+        self,
+        role: AllowedRole,
+        messages: list[dict[str, str]],
+        schema_model: type[T],
+        *,
+        allow_failover: bool = False,
+        bypass_cache: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[T, LLMResponse]:
+        """Request JSON matching a Pydantic schema, retrying once with a repair prompt."""
+        response = self.chat(
+            role,
+            messages,
+            allow_failover=allow_failover,
+            bypass_cache=bypass_cache,
+            response_format={"type": "json_object"},
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        raw_text = _strip_json_fences(response.content)
+        try:
+            parsed = schema_model.model_validate_json(raw_text)
+            return parsed, response
+        except (ValidationError, ValueError) as first_err:
+            logger.warning(
+                "LLM JSON validation failed; attempting repair",
+                extra={"role": role, "provider": response.provider, "model": response.model},
+            )
+            repair_messages = [
+                *messages,
+                {"role": "assistant", "content": response.content},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous JSON output failed validation with error:\n{first_err}\n\n"
+                        "Return ONLY a valid JSON object strictly matching the required schema."
+                    ),
+                },
+            ]
+            repaired_resp = self.chat(
+                role,
+                repair_messages,
+                allow_failover=allow_failover,
+                bypass_cache=bypass_cache,
+                response_format={"type": "json_object"},
+                temperature=0.0,
+                max_tokens=max_tokens,
+            )
+            repaired_raw = _strip_json_fences(repaired_resp.content)
+            try:
+                parsed = schema_model.model_validate_json(repaired_raw)
+                return parsed, repaired_resp
+            except (ValidationError, ValueError) as second_err:
+                raise LLMJSONValidationError(
+                    f"JSON repair failed for role '{role}': {second_err}"
+                ) from second_err

@@ -165,6 +165,8 @@ def test_build_index_manifest_search_and_cli_smoke(
     assert saved_manifest["chunking_config"]["name"] == "test_sec"
     assert "fastembed" in saved_manifest["library_versions"]
     assert "git_sha" in saved_manifest
+    assert isinstance(saved_manifest["git_dirty"], bool)
+    assert len(saved_manifest["corpus_sha256"]) == 64
     assert saved_manifest["build_seconds"] >= 0.0
     assert saved_manifest["embed_seconds"] >= 0.0
     assert saved_manifest["file_sizes_bytes"]["total_bytes"] > 0

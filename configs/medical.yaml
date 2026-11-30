@@ -7,9 +7,19 @@ license_allowlist:
   - "CC BY"
   - "CC0"
 
-# Ingestion sizing
+# Ingestion sizing & quality filters
 max_articles: 400
 sample_articles: 20
+min_words: 800
+exclude_article_types:
+  - "correction"
+  - "retraction"
+  - "erratum"
+  - "expression-of-concern"
+  - "article-commentary"
+  - "editorial"
+  - "letter"
+  - "news"
 
 # Candidate selection preferences (applied during ranking & recorded per document)
 preferred_article_types:
@@ -25,6 +35,7 @@ recent_years_window: 5
 output_dir: "data/medical"
 cache_dir: "data/medical/cache/jats"
 documents_path: "data/medical/documents.jsonl"
+corpus_manifest_path: "data/medical/corpus_manifest.json"
 report_path: "docs/corpus_report.md"
 
 # NCBI E-Utilities settings

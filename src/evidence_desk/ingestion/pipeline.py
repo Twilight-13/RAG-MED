@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from evidence_desk.config.settings import MedicalCorpusConfig
+from evidence_desk.ingestion.corpus_manifest import write_corpus_manifest
 from evidence_desk.ingestion.jats_parser import parse_jats_xml
 from evidence_desk.ingestion.models import DocumentRecord
 from evidence_desk.ingestion.ncbi_client import NCBIClient, SummaryItem
@@ -221,6 +222,7 @@ def run_ingestion(
 
     records: list[DocumentRecord] = []
     skipped_by_reason: dict[str, int] = {}
+    excluded_types = {t.strip().lower() for t in config.exclude_article_types}
     fetch_chunk_size = max(
         config.batch_size * 2,
         target_limit if target_limit <= 40 else config.batch_size * 2,
@@ -257,6 +259,26 @@ def run_ingestion(
                 logger.info("Skipped candidate", extra={"pmcid": cand.pmcid, "reason": reason})
                 continue
 
+            article_type_norm = (parsed.record.article_type or "").strip().lower()
+            if article_type_norm in excluded_types:
+                reason = f"excluded_article_type:{article_type_norm}"
+                skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
+                logger.info("Excluded candidate", extra={"pmcid": cand.pmcid, "reason": reason})
+                continue
+
+            if parsed.record.word_count() < config.min_words:
+                reason = "below_min_words"
+                skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
+                logger.info(
+                    "Excluded short candidate",
+                    extra={
+                        "pmcid": cand.pmcid,
+                        "words": parsed.record.word_count(),
+                        "min_words": config.min_words,
+                    },
+                )
+                continue
+
             inclusion_reason = _build_inclusion_reason(
                 cand, parsed.record, parsed.subjects, config, current_year
             )
@@ -264,11 +286,21 @@ def run_ingestion(
             records.append(final_record)
 
     _write_jsonl_atomic(config.documents_path, records)
+    manifest = write_corpus_manifest(
+        documents_path=config.documents_path,
+        manifest_path=config.corpus_manifest_path,
+        excluded_by_reason=skipped_by_reason,
+        topic=config.topic,
+        min_words=config.min_words,
+        exclude_article_types=config.exclude_article_types,
+        license_allowlist=config.license_allowlist,
+    )
     logger.info(
         "Ingestion finished",
         extra={
             "records_written": len(records),
             "output_path": str(config.documents_path),
+            "corpus_sha256": manifest["corpus_sha256"][:12],
             "skipped": json.dumps(skipped_by_reason),
         },
     )
