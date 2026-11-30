@@ -1,0 +1,34 @@
+# Medical corpus pack configuration for evidence-desk (Step 1: ingestion)
+# Keep `topic` as a single editable field so swapping the corpus topic is a one-line change.
+topic: "Parkinson's disease"
+
+# Strict open-access allow-list (verified directly in each article's JATS XML)
+license_allowlist:
+  - "CC BY"
+  - "CC0"
+
+# Ingestion sizing
+max_articles: 400
+sample_articles: 20
+
+# Candidate selection preferences (applied during ranking & recorded per document)
+preferred_article_types:
+  - "review"
+  - "systematic review"
+  - "meta-analysis"
+  - "guideline"
+  - "practice guideline"
+  - "consensus"
+recent_years_window: 5
+
+# Output & cache paths (data/ is gitignored)
+output_dir: "data/medical"
+cache_dir: "data/medical/cache/jats"
+documents_path: "data/medical/documents.jsonl"
+report_path: "docs/corpus_report.md"
+
+# NCBI E-Utilities settings
+eutils_base_url: "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+request_timeout_seconds: 30.0
+max_retries: 5
+batch_size: 20
