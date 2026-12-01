@@ -28,6 +28,12 @@ CANDIDATE_TARGETS: dict[QuestionType, int] = {
     "advice_seeking": 14,
 }
 
+STEP3C_TARGET_SINGLE_DOC = 75
+STEP3C_TARGET_MULTI_DOC = 18
+STEP3C_TARGET_UNANSWERABLE_HARD = 24
+STEP3C_TARGET_UNANSWERABLE_OOD = 18
+STEP3C_TARGET_ADVICE_SEEKING = 14
+
 
 class GoldSpan(BaseModel):
     """Verified verbatim evidence span in canonical_text with full source attribution."""

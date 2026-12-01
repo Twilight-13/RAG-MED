@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AllowedProvider = Literal["gemini", "groq"]
-AllowedRole = Literal["question_gen", "judge", "answerer"]
+AllowedRole = Literal["question_gen", "judge", "self_contained", "answerer"]
 
 
 class LLMKeySettings(BaseSettings):
@@ -32,6 +32,26 @@ class LLMKeySettings(BaseSettings):
         return cleaned if cleaned else None
 
 
+class ModelQuotaOverride(BaseModel):
+    """Optional per-model rate-limit overrides under a provider."""
+
+    rpm: int | None = Field(default=None, ge=1)
+    rpd: int | None = Field(default=None, ge=1)
+    tpm: int | None = Field(default=None, ge=1)
+    tpd: int | None = Field(default=None, ge=1)
+    tpd_stop_reserve_fraction: float | None = Field(default=None, ge=0.0, lt=1.0)
+
+
+class ResolvedModelLimits(BaseModel):
+    """Effective rate limits for a single (provider, model) pair."""
+
+    rpm: int
+    rpd: int
+    tpm: int
+    tpd: int | None
+    tpd_stop_reserve_fraction: float
+
+
 class ProviderConfig(BaseModel):
     """Endpoint and rate-limit configuration for an OpenAI-compatible provider."""
 
@@ -42,8 +62,32 @@ class ProviderConfig(BaseModel):
     tpm: int = Field(default=250_000, ge=1)
     tpd: int | None = Field(default=None, ge=1)
     tpd_stop_reserve_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
+    models: dict[str, ModelQuotaOverride] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=60.0, gt=0.0)
     max_retries: int = Field(default=4, ge=0)
+
+    def limits_for_model(self, model: str) -> ResolvedModelLimits:
+        """Return effective rate limits combining provider defaults with model overrides."""
+        override = self.models.get(model)
+        if override is None:
+            return ResolvedModelLimits(
+                rpm=self.rpm,
+                rpd=self.rpd,
+                tpm=self.tpm,
+                tpd=self.tpd,
+                tpd_stop_reserve_fraction=self.tpd_stop_reserve_fraction,
+            )
+        return ResolvedModelLimits(
+            rpm=override.rpm if override.rpm is not None else self.rpm,
+            rpd=override.rpd if override.rpd is not None else self.rpd,
+            tpm=override.tpm if override.tpm is not None else self.tpm,
+            tpd=override.tpd if override.tpd is not None else self.tpd,
+            tpd_stop_reserve_fraction=(
+                override.tpd_stop_reserve_fraction
+                if override.tpd_stop_reserve_fraction is not None
+                else self.tpd_stop_reserve_fraction
+            ),
+        )
 
 
 class ModelTarget(BaseModel):

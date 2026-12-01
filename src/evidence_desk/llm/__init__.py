@@ -11,8 +11,10 @@ from evidence_desk.llm.client import (
 from evidence_desk.llm.config import (
     LLMConfig,
     LLMKeySettings,
+    ModelQuotaOverride,
     ModelTarget,
     ProviderConfig,
+    ResolvedModelLimits,
     RoleChainConfig,
     load_llm_config,
 )
@@ -30,10 +32,12 @@ __all__ = [
     "LLMJSONValidationError",
     "LLMKeySettings",
     "LLMResponse",
+    "ModelQuotaOverride",
     "ModelTarget",
     "ProviderConfig",
     "ProviderRateLimiter",
     "QuotaExhaustedError",
+    "ResolvedModelLimits",
     "RoleChainConfig",
     "load_llm_config",
 ]

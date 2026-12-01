@@ -27,12 +27,11 @@ def _make_test_config(tmp_path: Path, *, max_retries: int = 2) -> LLMConfig:
     cfg = load_llm_config(Path("configs/llm.yaml"))
     cfg.cache_dir = tmp_path / "llm_cache"
     cfg.calls_log_path = tmp_path / "logs" / "llm_calls.jsonl"
-    cfg.providers["gemini"].max_retries = max_retries
-    cfg.providers["groq"].max_retries = max_retries
-    cfg.providers["gemini"].rpm = 100
-    cfg.providers["groq"].rpm = 100
-    cfg.providers["gemini"].rpd = 100
-    cfg.providers["groq"].rpd = 100
+    for prov_name in ("gemini", "groq"):
+        cfg.providers[prov_name].max_retries = max_retries
+        cfg.providers[prov_name].rpm = 100
+        cfg.providers[prov_name].rpd = 100
+        cfg.providers[prov_name].models.clear()
     return cfg
 
 
@@ -308,8 +307,10 @@ def test_daily_token_budget_reserve_stop_and_log_seeding(tmp_path: Path) -> None
         r1 = client.chat("question_gen", [{"role": "user", "content": "first"}])
         assert r1.provider == "groq"
         assert client.daily_usage("groq")["daily_tokens"] == 905
+        assert client.daily_usage("groq", "openai/gpt-oss-120b")["daily_tokens"] == 905
+        assert client.daily_usage("groq", "openai/gpt-oss-120b")["below_reserve"] is True
 
-        # Next Groq call must stop even with allow_failover=True when stop_on_token_budget=True
+        # Next gpt-oss call must stop even with allow_failover=True and stop_on_token_budget=True
         with pytest.raises(DailyTokenBudgetExceededError):
             client.chat(
                 "question_gen",
@@ -326,5 +327,116 @@ def test_daily_token_budget_reserve_stop_and_log_seeding(tmp_path: Path) -> None
             sleep_fn=lambda _: None,
         )
         assert restarted.daily_usage("groq")["daily_tokens"] == 905
+        assert restarted.daily_usage("groq", "openai/gpt-oss-120b")["daily_tokens"] == 905
         with pytest.raises(DailyTokenBudgetExceededError):
             restarted.chat("question_gen", [{"role": "user", "content": "third"}])
+
+
+def test_per_model_quotas_reasoning_effort_and_cli_llm_usage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = load_llm_config(Path("configs/llm.yaml"))
+    cfg.cache_dir = tmp_path / "llm_cache"
+    cfg.calls_log_path = tmp_path / "logs" / "llm_calls.jsonl"
+    cfg.providers["groq"].rpm = 500
+    cfg.providers["groq"].models["openai/gpt-oss-120b"].tpd = 1000
+    cfg.providers["groq"].models["openai/gpt-oss-120b"].tpd_stop_reserve_fraction = 0.10
+    cfg.providers["groq"].models["qwen/qwen3.8-27b"].tpd = 1000
+    cfg.providers["groq"].models["qwen/qwen3.8-27b"].tpd_stop_reserve_fraction = 0.10
+
+    seen_payloads: list[dict[str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        if payload["model"] == "openai/gpt-oss-120b":
+            return httpx.Response(200, json=_ok_body("oss ok", prompt_tok=850, comp_tok=60))
+        return httpx.Response(200, json=_ok_body("qwen ok", prompt_tok=40, comp_tok=10))
+
+    day_fn = lambda: "2026-12-01"  # noqa: E731
+    limiter = ProviderRateLimiter(day_fn=day_fn, sleep_fn=lambda _: None)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            rate_limiter=limiter,
+            sleep_fn=lambda _: None,
+        )
+        # 1. question_gen hits gpt-oss-120b with reasoning_effort="low" and NO reasoning_format
+        r_oss = client.chat("question_gen", [{"role": "user", "content": "q"}])
+        assert r_oss.model == "openai/gpt-oss-120b"
+        assert seen_payloads[-1]["reasoning_effort"] == "low"
+        assert "reasoning_format" not in seen_payloads[-1]
+
+        # 2. gpt-oss-120b is now at 910/1000 (below reserve), but qwen/qwen3.8-27b stays unaffected
+        with pytest.raises(DailyTokenBudgetExceededError, match="openai/gpt-oss-120b"):
+            client.chat("judge", [{"role": "user", "content": "judge q"}])
+
+        qwen_target = cfg.roles["judge"].fallbacks[0]
+        r_qwen = client.chat_target("judge", qwen_target, [{"role": "user", "content": "vote"}])
+        assert r_qwen.model == "qwen/qwen3.8-27b"
+        assert "reasoning_effort" not in seen_payloads[-1]
+
+        # 3. Fresh client seeds log counts per (provider, model) separately
+        restarted = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            rate_limiter=ProviderRateLimiter(day_fn=day_fn, sleep_fn=lambda _: None),
+            sleep_fn=lambda _: None,
+        )
+        assert restarted.daily_usage("groq", "openai/gpt-oss-120b")["daily_tokens"] == 910
+        assert restarted.daily_usage("groq", "openai/gpt-oss-120b")["below_reserve"] is True
+        assert restarted.daily_usage("groq", "qwen/qwen3.8-27b")["daily_tokens"] == 50
+        assert restarted.daily_usage("groq", "qwen/qwen3.8-27b")["below_reserve"] is False
+
+    # 4. Verify CLI `llm-usage` works offline cleanly on persisted config + log
+    from datetime import UTC, datetime
+
+    from evidence_desk.cli import main as cli_main
+
+    today_utc = datetime.now(tz=UTC).date().isoformat()
+    cfg.calls_log_path.write_text(
+        json.dumps(
+            {
+                "ts": f"{today_utc}T01:00:00+00:00",
+                "provider": "groq",
+                "model": "openai/gpt-oss-120b",
+                "prompt_tokens": 900,
+                "completion_tokens": 10,
+                "cached": False,
+                "error": None,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "ts": f"{today_utc}T01:05:00+00:00",
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "cached": False,
+                "error": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg_yaml = tmp_path / "llm_test.yaml"
+    cfg_yaml.write_text(
+        Path("configs/llm.yaml")
+        .read_text(encoding="utf-8")
+        .replace("logs/llm_calls.jsonl", cfg.calls_log_path.as_posix())
+        .replace("tpd: 200000", "tpd: 1000"),
+        encoding="utf-8",
+    )
+    rc = cli_main(["llm-usage", "--llm-config", str(cfg_yaml)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "groq/openai/gpt-oss-120b: req=1/950" in out
+    assert "BELOW_RESERVE" in out
+    assert "groq/qwen/qwen3.8-27b: req=0/950" in out
+    assert "gemini/gemini-3.5-flash-lite: req=1/250" in out

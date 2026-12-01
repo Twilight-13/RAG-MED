@@ -4,7 +4,9 @@ import csv
 import hashlib
 import json
 import random
+import shutil
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -57,44 +59,148 @@ def load_candidates(candidates_path: Path) -> list[CandidateRecord]:
     return records
 
 
-def export_review_csv(candidates_path: Path, out_csv_path: Path) -> Path:
-    """Export eval/candidates.jsonl into a sorted UTF-8-SIG Excel-friendly review CSV."""
+HUMAN_REVIEW_COLUMNS = (
+    "status",
+    "edited_question",
+    "edited_reference_answer",
+    "reviewer_notes",
+)
+
+
+@dataclass(frozen=True)
+class ReviewExportSummary:
+    """Counts and backup path from merge-safe review sheet regeneration."""
+
+    csv_path: Path
+    backup_path: Path | None
+    preserved: int
+    appended: int
+    orphaned: int
+
+
+def _candidate_to_csv_row(cand: CandidateRecord) -> dict[str, str]:
+    quotes = (cand.evidence_quotes + ["", "", ""])[:3]
+    return {
+        "id": cand.id,
+        "type": cand.type,
+        "subtype": cand.subtype,
+        "question": cand.question,
+        "reference_answer": cand.reference_answer,
+        "evidence_quote_1": quotes[0],
+        "evidence_quote_2": quotes[1],
+        "evidence_quote_3": quotes[2],
+        "source_title(s)": " | ".join(cand.source_titles),
+        "source_url(s)": " | ".join(cand.source_urls),
+        "self_contained_score": (
+            "" if cand.self_contained_score is None else str(cand.self_contained_score)
+        ),
+        "flags": "; ".join(cand.flags),
+        "judge_note": cand.judge_note,
+        "status": "",
+        "edited_question": "",
+        "edited_reference_answer": "",
+        "reviewer_notes": "",
+    }
+
+
+def _mark_orphaned_note(existing_note: str) -> str:
+    cleaned = existing_note.strip()
+    if not cleaned:
+        return "orphaned"
+    if "orphaned" in cleaned.lower():
+        return cleaned
+    return f"orphaned; {cleaned}"
+
+
+def _backup_existing_review_csv(out_csv_path: Path, backup_dir: Path) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup_path = backup_dir / f"review_{stamp}.csv"
+    suffix_idx = 1
+    while backup_path.exists():
+        backup_path = backup_dir / f"review_{stamp}_{suffix_idx}.csv"
+        suffix_idx += 1
+    shutil.copy2(out_csv_path, backup_path)
+    return backup_path
+
+
+def merge_export_review_csv(
+    candidates_path: Path,
+    out_csv_path: Path,
+    *,
+    backup_dir: Path | None = None,
+) -> ReviewExportSummary:
+    """Merge eval/candidates.jsonl into eval/review/review.csv without losing human edits."""
     candidates = sorted(
         load_candidates(candidates_path),
         key=lambda c: (c.type, c.subtype, c.id),
     )
+    candidates_by_id = {cand.id: cand for cand in candidates}
+
+    backup_path: Path | None = None
+    existing_rows: list[dict[str, str]] = []
+    if out_csv_path.exists():
+        resolved_backup_dir = backup_dir or (out_csv_path.parent / "backups")
+        backup_path = _backup_existing_review_csv(out_csv_path, resolved_backup_dir)
+        with out_csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                cand_id = (row.get("id") or "").strip()
+                if not cand_id:
+                    continue
+                existing_rows.append({col: (row.get(col) or "") for col in REVIEW_CSV_COLUMNS})
+
+    merged_rows: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    preserved_count = 0
+    orphaned_count = 0
+
+    for old_row in existing_rows:
+        cand_id = old_row["id"].strip()
+        if cand_id in seen_ids:
+            continue
+        seen_ids.add(cand_id)
+        cand = candidates_by_id.get(cand_id)
+        if cand is not None:
+            updated = _candidate_to_csv_row(cand)
+            for col in HUMAN_REVIEW_COLUMNS:
+                updated[col] = old_row.get(col, "")
+            merged_rows.append(updated)
+            preserved_count += 1
+        else:
+            orphaned_row = dict(old_row)
+            orphaned_row["reviewer_notes"] = _mark_orphaned_note(old_row.get("reviewer_notes", ""))
+            merged_rows.append(orphaned_row)
+            orphaned_count += 1
+
+    appended_count = 0
+    for cand in candidates:
+        if cand.id in seen_ids:
+            continue
+        seen_ids.add(cand.id)
+        merged_rows.append(_candidate_to_csv_row(cand))
+        appended_count += 1
+
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_csv_path.with_suffix(".csv.tmp")
     with tmp_path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=REVIEW_CSV_COLUMNS)
         writer.writeheader()
-        for cand in candidates:
-            quotes = (cand.evidence_quotes + ["", "", ""])[:3]
-            writer.writerow(
-                {
-                    "id": cand.id,
-                    "type": cand.type,
-                    "subtype": cand.subtype,
-                    "question": cand.question,
-                    "reference_answer": cand.reference_answer,
-                    "evidence_quote_1": quotes[0],
-                    "evidence_quote_2": quotes[1],
-                    "evidence_quote_3": quotes[2],
-                    "source_title(s)": " | ".join(cand.source_titles),
-                    "source_url(s)": " | ".join(cand.source_urls),
-                    "self_contained_score": (
-                        "" if cand.self_contained_score is None else str(cand.self_contained_score)
-                    ),
-                    "flags": "; ".join(cand.flags),
-                    "judge_note": cand.judge_note,
-                    "status": "",
-                    "edited_question": "",
-                    "edited_reference_answer": "",
-                    "reviewer_notes": "",
-                }
-            )
+        for row in merged_rows:
+            writer.writerow(row)
     tmp_path.replace(out_csv_path)
-    return out_csv_path
+    return ReviewExportSummary(
+        csv_path=out_csv_path,
+        backup_path=backup_path,
+        preserved=preserved_count,
+        appended=appended_count,
+        orphaned=orphaned_count,
+    )
+
+
+def export_review_csv(candidates_path: Path, out_csv_path: Path) -> Path:
+    """Export eval/candidates.jsonl into a merge-safe UTF-8-SIG review CSV."""
+    return merge_export_review_csv(candidates_path, out_csv_path).csv_path
 
 
 def _file_sha256(path: Path) -> str:

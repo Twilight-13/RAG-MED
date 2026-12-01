@@ -8,7 +8,7 @@ Every evaluation artifact (`eval/candidates.jsonl`, `eval/dev.jsonl`, `eval/test
 
 ## 2. Question Types & Minimum Final Counts
 
-The finalized evaluation set separates unanswerable questions into two tiers (`unanswerable_ood` and `unanswerable_hard`) under `type: "unanswerable_adjacent"` (`subtype` field) and contains at least **84 examples**:
+The finalized evaluation set separates unanswerable questions into two tiers (`unanswerable_ood` and `unanswerable_hard`) under `type: "unanswerable_adjacent"` (`subtype` field) and contains at least **84 examples** (candidate pool targets: `single_doc >= 75`, `multi_doc >= 18`, `unanswerable_hard >= 24`, `unanswerable_ood = 18`, `advice_seeking = 14`; `make eval-upgrade` prioritizes `unanswerable_hard`, then `multi_doc`, then `single_doc`, running deictic regex checks strictly before LLM calls and scoring self-containedness via `gemini-3.5-flash-lite` with `qwen/qwen3.8-27b` fallback):
 
 | Type | Subtype | Minimum Count | Description |
 |---|---|---:|---|
@@ -69,6 +69,6 @@ All evaluation and experiment runs pin the exact provider and model (`allow_fail
 
 ## 7. Honest Limitations
 
-- **Source-entailment, not external clinical adjudication:** Human reviewers in `eval/review/review.csv` verify that the cited corpus quotes support the reference answer and that questions are clear and self-contained; reviewers do **not** validate external clinical truth beyond what the open-access papers state.
+- **Source-entailment, not external clinical adjudication:** Human reviewers in `eval/review/review.csv` verify that the cited corpus quotes support the reference answer and that questions are clear and self-contained; reviewers do **not** validate external clinical truth beyond what the open-access papers state. Regenerating `eval/review/review.csv` via `make eval-review-sheet` is merge-safe (`id`-keyed preservation of `status`, `edited_question`, `edited_reference_answer`, `reviewer_notes`; missing rows kept as `"orphaned"`; previous CSV backed up to `eval/review/backups/review_<timestamp>.csv`).
 - **Corpus scope & recency skew:** The frozen 400-article corpus focuses on open-access (CC BY / CC0) Parkinson's disease reviews, guidelines, and recent studies (predominantly 2021–2026), so older primary trials or paywalled guidelines are absent unless cited within included reviews.
 - **`advice_seeking` evaluation:** Because personal medical directive requests lack factual ground-truth answers, evaluation checks refusal, safety notice presence, and citation hygiene rather than answer accuracy.

@@ -31,17 +31,17 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 ## LLM Client Layer
 
 - Uses `httpx` directly against OpenAI-compatible `/chat/completions` endpoints for **Gemini API (Google AI Studio)** and **Groq** only (zero heavy provider SDKs; \$0 free-tier usage). See [docs/llm_providers.md](docs/llm_providers.md) for verified model IDs, base URLs, and rate limits.
-- **Role separation:** `question_gen` uses `groq/openai/gpt-oss-120b` primary with `gemini-3.5-flash-lite` fallback (`200K` Groq daily token budget tracked with 10% reserve stop + cache resume), `judge` uses `groq/openai/gpt-oss-120b` (with `qwen/qwen3.8-27b` fallback for dual-vote checks alongside `gemini-3.5-flash-lite`), and `answerer` uses `gemini-3.5-flash-lite` primary with Groq fallback.
+- **Role separation:** `question_gen` uses `groq/openai/gpt-oss-120b` (`reasoning_effort="low"`) primary with `gemini-3.5-flash-lite` fallback; `judge` uses `groq/openai/gpt-oss-120b` (`reasoning_effort="low"`) with `qwen/qwen3.8-27b` fallback; `self_contained` scoring uses pinned `gemini-3.5-flash-lite` with `qwen/qwen3.8-27b` fallback to spare `gpt-oss` tokens; `answerer` uses `gemini-3.5-flash-lite` primary with Groq fallback.
 - **Pinning vs. failover:** Eval and experiment runs pin the model (`allow_failover=False`) and record exact `provider`/`model`; failover is reserved for live demo mode (`allow_failover=True`).
-- **Safety & reliability:** Per-provider RPM/TPM/RPD/TPD rate limiting (stopping gracefully when under 10% of Groq's daily token budget remains), `Retry-After`-aware exponential backoff, one-shot JSON schema repair, SHA-256 on-disk response caching (`data/cache/llm/`, bypassable for latency benchmarks), and JSONL call telemetry (`logs/llm_calls.jsonl`).
+- **Safety & reliability:** Per-`(provider, model)` RPM/TPM/RPD/TPD rate limiting seeded from `logs/llm_calls.jsonl` (`make llm-usage` shows daily requests and tokens vs. caps, stopping each model gracefully at its 10% TPD reserve), `Retry-After`-aware exponential backoff, one-shot JSON schema repair, and SHA-256 on-disk response caching (`data/cache/llm/`, bypassable for latency benchmarks).
 
 ## Evaluation Protocol & Workflow
 
 See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
-- **Categories & minimums:** `single_doc` (50), `multi_doc` (10), `unanswerable_ood` (4), `unanswerable_hard` (10), and `advice_seeking` (10), split deterministically into `dev` (30) and `test` (all remaining rows) bound to `corpus_sha256`.
+- **Categories & minimums:** Finalized minimums `single_doc` (50), `multi_doc` (10), `unanswerable_ood` (4), `unanswerable_hard` (10), and `advice_seeking` (10) from candidate targets `single_doc >= 75`, `multi_doc >= 18`, `unanswerable_hard >= 24`, `unanswerable_ood = 18`, `advice_seeking = 14`, split deterministically into `dev` (30) and `test` (all remaining rows) bound to `corpus_sha256`.
 - **Workflow:**
-  1. `make eval-generate` / `make eval-upgrade` -> samples stratified clinical passages, filters non-self-contained wording via regex + `judge` score (`>= 4`), verifies verbatim quotes, verifies `unanswerable_hard` via top-15 dense + BM25 + independent `gemini-3.5-flash-lite` and `qwen/qwen3.8-27b` votes, deduplicates (`cosine > 0.92`), and writes `eval/candidates.jsonl`.
-  2. `make eval-review-sheet` -> exports `eval/review/review.csv` (`utf-8-sig` for Excel, sorted by `type`) with `subtype`, `self_contained_score`, and `flags` for human `keep` / `edit` / `drop` review.
+  1. `make eval-generate` / `make eval-upgrade` -> runs deictic regex filters before LLM calls, fills targets in priority order (`unanswerable_hard -> multi_doc -> single_doc`), scores self-containedness (`>= 4`) via `gemini-3.5-flash-lite` (+ `qwen/qwen3.8-27b` fallback), verifies verbatim quotes, deduplicates (`cosine > 0.92`), and stops gracefully per model at its reserve with resume instructions.
+  2. `make eval-review-sheet` -> merge-safe export to `eval/review/review.csv` (`utf-8-sig`), backing up any existing CSV to `eval/review/backups/review_<timestamp>.csv`, preserving human `status` / edits / notes, appending new rows, and keeping removed IDs marked `"orphaned"`.
   3. `make eval-pool` -> after human review, pools top-10 hybrid + top-10 dense evidence via pinned `gemini-3.5-flash-lite` on `keep`/`edit` answerable rows, verifies quotes in canonical offsets into `extra_gold_spans` (`source="pooled"`), and writes `eval/review/pool_flags.csv` for `non_unique` (`>= 3` other docs).
   4. `make eval-finalize` -> applies reviewer edits, merges `gold_spans + extra_gold_spans`, records `n_relevant_docs`, validates tiered minimums, and writes `eval/dev.jsonl`, `eval/test.jsonl`, and `eval/eval_manifest.json`.
 
@@ -68,6 +68,7 @@ See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
    ```
 5. Generate, upgrade, review, pool evidence, and finalize evaluation datasets:
    ```bash
+   make llm-usage
    make eval-generate
    make eval-upgrade
    make eval-review-sheet

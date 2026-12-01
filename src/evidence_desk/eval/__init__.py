@@ -10,6 +10,11 @@ from evidence_desk.eval.generate import (
 from evidence_desk.eval.models import (
     CANDIDATE_TARGETS,
     PROTOCOL_MINIMUMS,
+    STEP3C_TARGET_ADVICE_SEEKING,
+    STEP3C_TARGET_MULTI_DOC,
+    STEP3C_TARGET_SINGLE_DOC,
+    STEP3C_TARGET_UNANSWERABLE_HARD,
+    STEP3C_TARGET_UNANSWERABLE_OOD,
     UNANSWERABLE_SUBTYPE_MINIMUMS,
     CandidateRecord,
     EvalExample,
@@ -21,7 +26,13 @@ from evidence_desk.eval.models import (
     is_chunk_span_hit,
 )
 from evidence_desk.eval.pooling import PoolSummary, pool_eval_evidence
-from evidence_desk.eval.review import export_review_csv, finalize_eval_set, load_candidates
+from evidence_desk.eval.review import (
+    ReviewExportSummary,
+    export_review_csv,
+    finalize_eval_set,
+    load_candidates,
+    merge_export_review_csv,
+)
 from evidence_desk.eval.sampling import (
     SampledPassage,
     sample_stratified_passages,
@@ -32,6 +43,11 @@ from evidence_desk.eval.sampling import (
 __all__ = [
     "CANDIDATE_TARGETS",
     "PROTOCOL_MINIMUMS",
+    "STEP3C_TARGET_ADVICE_SEEKING",
+    "STEP3C_TARGET_MULTI_DOC",
+    "STEP3C_TARGET_SINGLE_DOC",
+    "STEP3C_TARGET_UNANSWERABLE_HARD",
+    "STEP3C_TARGET_UNANSWERABLE_OOD",
     "UNANSWERABLE_SUBTYPE_MINIMUMS",
     "CandidateRecord",
     "EvalExample",
@@ -40,6 +56,7 @@ __all__ = [
     "JudgeVoteRecord",
     "PoolSummary",
     "QuestionType",
+    "ReviewExportSummary",
     "SampledPassage",
     "UnanswerableSubtype",
     "UpgradeSummary",
@@ -50,6 +67,7 @@ __all__ = [
     "has_banned_deictic_phrase",
     "is_chunk_span_hit",
     "load_candidates",
+    "merge_export_review_csv",
     "pool_eval_evidence",
     "sample_stratified_passages",
     "select_multi_doc_pairs",

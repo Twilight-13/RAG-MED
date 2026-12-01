@@ -8,53 +8,86 @@ providers:
     # Live 429 QuotaFailure responses on 2026-11-30 showed:
     # - gemini-3-flash-preview: 5 RPM, 20 RPD (insufficient daily cap for ~100-call runs)
     # - gemini-3.5-flash-lite: 15 RPM, >20 RPD verified
-    # Configure conservative 12 RPM default below to avoid 429 bursts.
     rpm: 12
     rpd: 250
     tpm: 250000
+    models:
+      gemini-3.5-flash-lite:
+        rpm: 12
+        rpd: 250
+        tpm: 250000
     timeout_seconds: 60.0
     max_retries: 4
 
   groq:
     base_url: "https://api.groq.com/openai/v1"
     api_key_env: "GROQ_API_KEY"
-    # Official Groq Free Plan limits for openai/gpt-oss-120b & qwen/qwen3.8-27b:
-    # 30 RPM, 1K RPD, 8K TPM, 200K TPD. Stop gracefully when <10% of TPD remains (180K).
+    # Official Groq Rate Limits page (console.groq.com/docs/rate-limits, 2026-12-01):
+    # Free Plan table lists separate per-MODEL-ID limits: 30 RPM, 1K RPD, 8K TPM, 200K TPD
+    # for both openai/gpt-oss-120b and qwen/qwen3.8-27b. Stop each model cleanly at <=10% TPD.
     rpm: 25
     rpd: 950
     tpm: 7500
     tpd: 200000
     tpd_stop_reserve_fraction: 0.10
+    models:
+      openai/gpt-oss-120b:
+        rpm: 25
+        rpd: 950
+        tpm: 7500
+        tpd: 200000
+        tpd_stop_reserve_fraction: 0.10
+      qwen/qwen3.8-27b:
+        rpm: 25
+        rpd: 950
+        tpm: 7500
+        tpd: 200000
+        tpd_stop_reserve_fraction: 0.10
     timeout_seconds: 60.0
     max_retries: 4
 
 roles:
-  # Stronger question generation via Groq openai/gpt-oss-120b primary; Gemini flash-lite fallback
+  # Groq openai/gpt-oss-120b primary with reasoning_effort="low" (reduces reasoning tokens from medium default)
   question_gen:
     primary:
       provider: "groq"
       model: "openai/gpt-oss-120b"
       temperature: 0.2
       max_tokens: 1536
+      reasoning_effort: "low"
     fallbacks:
       - provider: "gemini"
         model: "gemini-3.5-flash-lite"
         temperature: 0.2
         max_tokens: 1024
 
-  # Groq-hosted production model from a different family (OpenAI GPT-OSS) than Gemini answerer
-  # Verified live qwen/qwen3.8-27b endpoint for dual-vote unanswerable checks (2026-12-01)
+  # Groq-hosted production model from a different family (OpenAI GPT-OSS) than Gemini answerer;
+  # qwen/qwen3.8-27b defaults to zero reasoning tokens on Groq ("default" / "none")
   judge:
     primary:
       provider: "groq"
       model: "openai/gpt-oss-120b"
       temperature: 0.0
       max_tokens: 1024
+      reasoning_effort: "low"
     fallbacks:
       - provider: "groq"
         model: "qwen/qwen3.8-27b"
         temperature: 0.0
         max_tokens: 1024
+
+  # Self-contained scorer moved to gemini-3.5-flash-lite primary + qwen fallback to spare gpt-oss tokens
+  self_contained:
+    primary:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+      temperature: 0.0
+      max_tokens: 512
+    fallbacks:
+      - provider: "groq"
+        model: "qwen/qwen3.8-27b"
+        temperature: 0.0
+        max_tokens: 512
 
   # Answerer chain: Gemini primary, Groq fallback (failover used ONLY in live demo mode)
   answerer:
@@ -68,6 +101,7 @@ roles:
         model: "openai/gpt-oss-120b"
         temperature: 0.1
         max_tokens: 1024
+        reasoning_effort: "low"
 
 cache_dir: "data/cache/llm"
 calls_log_path: "logs/llm_calls.jsonl"

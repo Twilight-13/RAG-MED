@@ -151,9 +151,9 @@ class LLMClient:
         log_path = self.config.calls_log_path
         if not log_path.exists():
             return
-        today = datetime.now(tz=UTC).date().isoformat()
-        counts: dict[str, int] = {}
-        tokens: dict[str, int] = {}
+        today = self._limiter.current_day()
+        counts: dict[tuple[str, str], int] = {}
+        tokens: dict[tuple[str, str], int] = {}
         try:
             with log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -169,29 +169,76 @@ class LLMClient:
                     counted_request = err is None or str(err).startswith("HTTP ")
                     if ts.startswith(today) and not row.get("cached", False) and counted_request:
                         prov = str(row.get("provider", ""))
-                        if prov:
-                            counts[prov] = counts.get(prov, 0) + 1
+                        mod = str(row.get("model", ""))
+                        if prov and mod:
+                            key = (prov, mod)
+                            counts[key] = counts.get(key, 0) + 1
                             tok = int(row.get("prompt_tokens") or 0) + int(
                                 row.get("completion_tokens") or 0
                             )
-                            tokens[prov] = tokens.get(prov, 0) + tok
+                            tokens[key] = tokens.get(key, 0) + tok
         except OSError:
             return
-        for prov, count in counts.items():
-            self._limiter.seed_daily_count(prov, count)
-        for prov, tok_total in tokens.items():
-            self._limiter.seed_daily_tokens(prov, tok_total)
+        for (prov, mod), count in counts.items():
+            self._limiter.seed_daily_count(prov, count, model=mod)
+        for (prov, mod), tok_total in tokens.items():
+            self._limiter.seed_daily_tokens(prov, tok_total, model=mod)
 
-    def daily_usage(self, provider: AllowedProvider) -> dict[str, int | None]:
+    def daily_usage(self, provider: AllowedProvider, model: str | None = None) -> dict[str, Any]:
         """Return current daily request and token counts alongside configured caps."""
-        reqs, toks = self._limiter.get_daily_usage(provider)
         prov_cfg = self.config.providers[provider]
+        if model is None:
+            reqs, toks = self._limiter.get_provider_daily_usage(provider)
+            return {
+                "provider": provider,
+                "daily_requests": reqs,
+                "rpd_cap": prov_cfg.rpd,
+                "daily_tokens": toks,
+                "tpd_cap": prov_cfg.tpd,
+            }
+
+        reqs, toks = self._limiter.get_daily_usage(provider, model)
+        limits = prov_cfg.limits_for_model(model)
+        reserve_tokens = (
+            int(limits.tpd * limits.tpd_stop_reserve_fraction) if limits.tpd is not None else None
+        )
+        tokens_remaining = max(0, limits.tpd - toks) if limits.tpd is not None else None
+        below_reserve = (
+            limits.tpd is not None
+            and limits.tpd > 0
+            and (limits.tpd - toks) <= (limits.tpd * limits.tpd_stop_reserve_fraction)
+        )
         return {
+            "provider": provider,
+            "model": model,
             "daily_requests": reqs,
-            "rpd_cap": prov_cfg.rpd,
+            "rpd_cap": limits.rpd,
+            "requests_remaining": max(0, limits.rpd - reqs),
             "daily_tokens": toks,
-            "tpd_cap": prov_cfg.tpd,
+            "tpd_cap": limits.tpd,
+            "tokens_remaining": tokens_remaining,
+            "reserve_fraction": (
+                limits.tpd_stop_reserve_fraction if limits.tpd is not None else None
+            ),
+            "reserve_tokens": reserve_tokens,
+            "below_reserve": below_reserve,
+            "requests_exhausted": reqs >= limits.rpd,
         }
+
+    def all_daily_usage(self) -> list[dict[str, Any]]:
+        """Return per-(provider, model) usage summaries across configured and logged models."""
+        pairs: set[tuple[AllowedProvider, str]] = set()
+        for prov, prov_cfg in self.config.providers.items():
+            for model_name in prov_cfg.models:
+                pairs.add((prov, model_name))
+        for chain in self.config.roles.values():
+            pairs.add((chain.primary.provider, chain.primary.model))
+            for fb in chain.fallbacks:
+                pairs.add((fb.provider, fb.model))
+        for prov, mod in self._limiter.list_tracked_models():
+            if prov in self.config.providers:
+                pairs.add((prov, mod))  # type: ignore[arg-type]
+        return [self.daily_usage(prov, mod) for prov, mod in sorted(pairs)]
 
     def _resolve_api_key(self, provider: AllowedProvider, prov_cfg: ProviderConfig) -> str:
         key = self._api_keys.get(provider) or os.environ.get(prov_cfg.api_key_env, "").strip()
@@ -296,6 +343,7 @@ class LLMClient:
                 return resp
 
         prov_cfg = self.config.providers[target.provider]
+        limits = prov_cfg.limits_for_model(target.model)
         api_key = self._resolve_api_key(target.provider, prov_cfg)
         url = f"{prov_cfg.base_url.rstrip('/')}/chat/completions"
         body: dict[str, Any] = {
@@ -311,11 +359,12 @@ class LLMClient:
             try:
                 self._limiter.acquire(
                     target.provider,
-                    rpm=prov_cfg.rpm,
-                    rpd=prov_cfg.rpd,
-                    tpm=prov_cfg.tpm,
-                    tpd=prov_cfg.tpd,
-                    tpd_stop_reserve_fraction=prov_cfg.tpd_stop_reserve_fraction,
+                    target.model,
+                    rpm=limits.rpm,
+                    rpd=limits.rpd,
+                    tpm=limits.tpm,
+                    tpd=limits.tpd,
+                    tpd_stop_reserve_fraction=limits.tpd_stop_reserve_fraction,
                     estimated_tokens=est_tokens,
                 )
                 response = self._client.post(
@@ -378,7 +427,7 @@ class LLMClient:
                     error=last_err,
                 )
                 if _is_hard_quota_error(response.status_code, response.text):
-                    self._limiter.mark_exhausted(target.provider, prov_cfg.rpd)
+                    self._limiter.mark_exhausted(target.provider, limits.rpd, model=target.model)
                     raise QuotaExhaustedError(last_err)
                 if attempt >= prov_cfg.max_retries:
                     raise LLMError(last_err)
@@ -412,7 +461,9 @@ class LLMClient:
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
             total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-            self._limiter.record_actual_tokens(target.provider, total_tokens, est_tokens)
+            self._limiter.record_actual_tokens(
+                target.provider, total_tokens, est_tokens, model=target.model
+            )
 
             if not bypass_cache:
                 self._cache.put(

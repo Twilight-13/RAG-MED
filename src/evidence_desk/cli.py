@@ -7,9 +7,9 @@ from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
 from evidence_desk.eval import (
-    export_review_csv,
     finalize_eval_set,
     generate_eval_candidates,
+    merge_export_review_csv,
     pool_eval_evidence,
     upgrade_eval_candidates,
 )
@@ -131,6 +131,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override for RRF constant k (default: manifest value).",
     )
 
+    usage_cmd = subparsers.add_parser(
+        "llm-usage",
+        help="Print today's UTC LLM requests and tokens per (provider, model) against caps.",
+    )
+    usage_cmd.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+
     ev_gen = subparsers.add_parser(
         "eval-generate",
         help="Generate stratified eval candidates from the frozen corpus.",
@@ -144,16 +150,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     ev_upg = subparsers.add_parser(
         "eval-upgrade",
-        help="Filter existing candidates, add higher-bar single/multi/hard rows.",
+        help="Filter candidates and fill targets in priority order (hard -> multi -> single).",
     )
     ev_upg.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
     ev_upg.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
     ev_upg.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
     ev_upg.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
     ev_upg.add_argument("--out", type=Path, default=None)
-    ev_upg.add_argument("--add-single", type=int, default=45)
-    ev_upg.add_argument("--add-multi", type=int, default=10)
-    ev_upg.add_argument("--add-hard", type=int, default=24)
+    ev_upg.add_argument("--target-single", type=int, default=75)
+    ev_upg.add_argument("--target-multi", type=int, default=18)
+    ev_upg.add_argument("--target-hard", type=int, default=24)
     ev_upg.add_argument("--seed", type=int, default=42)
     ev_upg.add_argument("--bypass-cache", action="store_true")
 
@@ -292,6 +298,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "llm-usage":
+        llm_cfg = load_llm_config(args.llm_config)
+        client = LLMClient(llm_cfg)
+        rows = client.all_daily_usage()
+        print(f"LLM daily usage (UTC date={client._limiter.current_day()}):")
+        for row in rows:
+            tpd_cap = row["tpd_cap"]
+            tok_part = (
+                f"{row['daily_tokens']}/{tpd_cap} tok "
+                f"(rem={row['tokens_remaining']}, reserve={row['reserve_tokens']})"
+                if tpd_cap is not None
+                else f"{row['daily_tokens']} tok (tpd=unbounded)"
+            )
+            status = (
+                "EXHAUSTED"
+                if row["requests_exhausted"]
+                else ("BELOW_RESERVE" if row["below_reserve"] else "OK")
+            )
+            print(
+                f"  {row['provider']}/{row['model']}: "
+                f"req={row['daily_requests']}/{row['rpd_cap']} (rem={row['requests_remaining']}) "
+                f"| {tok_part} | status={status}"
+            )
+        return 0
+
     if args.command == "eval-generate":
         corpus_cfg = load_corpus_config(args.corpus_config)
         llm_cfg = load_llm_config(args.llm_config)
@@ -332,13 +363,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_path=args.out,
                 llm_client=llm_client,
                 embedder=embedder,
-                add_single_doc=args.add_single,
-                add_multi_doc=args.add_multi,
-                target_unanswerable_hard=args.add_hard,
+                target_single_doc=args.target_single,
+                target_multi_doc=args.target_multi,
+                target_unanswerable_hard=args.target_hard,
                 seed=args.seed,
                 bypass_cache=args.bypass_cache,
             )
-            groq_usage = llm_client.daily_usage("groq")
+            groq_usage = {
+                row["model"]: {
+                    "req": f"{row['daily_requests']}/{row['rpd_cap']}",
+                    "tok": f"{row['daily_tokens']}/{row['tpd_cap']}",
+                    "below_reserve": row["below_reserve"],
+                }
+                for row in llm_client.all_daily_usage()
+                if row["provider"] == "groq"
+            }
         print(
             f"[run_id={run_id}] Upgraded candidates at {up_summary.output_path} | "
             f"types={up_summary.counts_by_type} subtypes={up_summary.counts_by_subtype} | "
@@ -349,8 +388,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"quote_drops={up_summary.quote_drops}/{up_summary.quote_attempts} "
             f"({up_summary.quote_drop_rate:.2%}) "
             f"dedupe_drops={up_summary.dedupe_drops} groq_daily={groq_usage} "
+            f"remaining={up_summary.remaining_targets} "
             f"stopped_due_to_budget={up_summary.stopped_due_to_budget}"
         )
+        if up_summary.stopped_due_to_budget:
+            print(
+                f"Resume later when model quota resets ({up_summary.stop_reason}). "
+                f"Remaining targets: {up_summary.remaining_targets}"
+            )
         return 0
 
     if args.command == "eval-pool":
@@ -383,8 +428,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "eval-review-sheet":
         log_settings = LogSettings()
         run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
-        csv_path = export_review_csv(args.candidates, args.out)
-        print(f"[run_id={run_id}] Wrote review sheet to {csv_path}")
+        rev_summary = merge_export_review_csv(args.candidates, args.out)
+        print(
+            f"[run_id={run_id}] Wrote review sheet to {rev_summary.csv_path} "
+            f"(preserved={rev_summary.preserved}, appended={rev_summary.appended}, "
+            f"orphaned={rev_summary.orphaned}, backup={rev_summary.backup_path})"
+        )
         return 0
 
     if args.command == "eval-finalize":

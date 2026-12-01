@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +11,9 @@ from pydantic import BaseModel, Field
 
 from evidence_desk.eval.models import (
     CANDIDATE_TARGETS,
+    STEP3C_TARGET_MULTI_DOC,
+    STEP3C_TARGET_SINGLE_DOC,
+    STEP3C_TARGET_UNANSWERABLE_HARD,
     CandidateRecord,
     GoldSpan,
     JudgeVoteRecord,
@@ -27,7 +30,7 @@ from evidence_desk.ingestion.models import DocumentRecord
 from evidence_desk.ingestion.report import load_documents
 from evidence_desk.llm.client import LLMClient
 from evidence_desk.llm.config import ModelTarget
-from evidence_desk.llm.rate_limit import DailyTokenBudgetExceededError
+from evidence_desk.llm.rate_limit import DailyTokenBudgetExceededError, QuotaExhaustedError
 from evidence_desk.retrieval.bm25_index import BM25Index
 from evidence_desk.retrieval.canonical import canonical_text
 from evidence_desk.retrieval.chunking import ChunkRecord, format_author_citation
@@ -41,7 +44,11 @@ logger = get_logger(__name__)
 _DEICTIC_RE = re.compile(
     r"\b(?:"
     r"the\s+researchers|the\s+authors|these\s+authors|"
-    r"(?:this|the)\s+(?:study|review|paper|article|trial|passage|text)|"
+    r"(?:this|the)\s+(?:study|review|paper|article|trial|passage|text|"
+    r"meta-analysis|systematic\s+review)|"
+    r"the\s+(?:studies|trials|reviews)|"
+    r"the\s+(?:included|reviewed|selected|analysed|analyzed)\s+(?:studies|trials|papers)|"
+    r"in\s+(?:the|these|those)\s+(?:studies|trials|reviews|articles|papers)|"
     r"these\s+studies|above\s+text|provided\s+text|given\s+passage|"
     r"one\s+of\s+the\s+(?:apps|applications|studies|trials)|"
     r"passage\s+[12]"
@@ -60,6 +67,7 @@ class _SingleDocLLMOut(BaseModel):
     evidence_quotes: list[str] = Field(min_length=1, max_length=3)
     specificity: int = Field(ge=1, le=5)
     answerable_from_passage_alone: bool
+    self_check_passed: bool = True
 
 
 class _MultiDocLLMOut(BaseModel):
@@ -69,6 +77,7 @@ class _MultiDocLLMOut(BaseModel):
     evidence_quotes_doc2: list[str] = Field(min_length=1, max_length=2)
     requires_both: bool
     specificity: int = Field(ge=1, le=5)
+    self_check_passed: bool = True
 
 
 class _UnanswerableProposal(BaseModel):
@@ -130,6 +139,7 @@ class UpgradeSummary:
     dedupe_drops: int
     stopped_due_to_budget: bool
     stop_reason: str = ""
+    remaining_targets: dict[str, int] = field(default_factory=dict)
 
 
 def has_banned_deictic_phrase(question: str) -> bool:
@@ -314,27 +324,40 @@ def _single_doc_v2_messages(passage: SampledPassage) -> list[dict[str, str]]:
                 f"({passage.year or 'n.d.'}, {passage.journal or 'PMC'})\n"
                 f"Section: {passage.heading_path}\n"
                 f"Passage:\n{passage.text}\n\n"
-                "Create ONE concrete, self-contained clinical or mechanistic question "
+                "Create ONE standalone, self-contained clinical or mechanistic question "
                 "answerable strictly from this passage alone.\n"
                 "Rules:\n"
+                "- Explicitly NAME ALL THREE in the question: (1) the condition, "
+                "(2) the intervention/drug/biomarker/diagnostic tool, and (3) the outcome.\n"
                 "- Target distinctive, checkable facts: clinical recommendations, numeric "
-                "results, named interventions/drugs, definitions, diagnostic criteria, "
-                "contraindications, or adverse events.\n"
-                "- AVOID methodology trivia (search strategies, PRISMA steps, database "
-                "lists, risk-of-bias tools, inclusion criteria) and generic background.\n"
-                "- Explicitly NAME the intervention, drug, biomarker, diagnostic tool, or "
-                "condition in the question.\n"
-                "- NEVER use document-referring phrases: 'the researchers', 'the authors', "
-                "'the study', 'this study', 'these studies', 'the review', 'this review', "
-                "'the paper', 'the article', 'the trial', 'the passage', 'the text', "
-                "'one of the studies/trials/apps', or 'et al.'.\n"
+                "results, definitions, diagnostic criteria, contraindications, or adverse "
+                "events. AVOID search/screening/RoB/PRISMA methodology trivia.\n"
+                "- NEVER use document-referring wording: 'the study/studies', "
+                "'in the/these/those studies/trials/reviews/articles/papers', "
+                "'the included/reviewed/selected/analyzed studies/trials/papers', "
+                "'the trials', 'the reviews', 'the meta-analysis', 'the systematic review', "
+                "'this study/review', 'the authors', 'the paper', 'the passage', 'et al.'.\n"
+                "- Examples (Good vs Bad):\n"
+                '  GOOD 1: "By how many UPDRS-III points does pramipexole monotherapy improve '
+                "motor symptoms over 24 weeks in early Parkinson's disease?\"\n"
+                '  GOOD 2: "What adverse events occur with subthalamic nucleus deep brain '
+                "stimulation in levodopa-responsive Parkinson's disease?\"\n"
+                '  BAD 1: "What UPDRS improvement was observed in the included studies for '
+                'this intervention?" (fails condition/intervention naming + banned wording)\n'
+                '  BAD 2: "According to the authors, what side effects occurred in the trials?" '
+                "(deictic document references + unnamed intervention/condition)\n"
+                "- Mandatory self-check BEFORE emitting JSON: verify your question names "
+                "the condition, intervention, and outcome cleanly without any banned "
+                "document-referring phrase; rewrite it if any check fails.\n"
                 "- reference_answer: at most 2 sentences using ONLY facts in the passage.\n"
                 "- evidence_quotes: 1 to 3 exact verbatim sentences copied "
                 "character-for-character from the passage.\n"
-                "- specificity: integer 1-5; answerable_from_passage_alone: bool.\n"
+                "- specificity: integer 1-5; answerable_from_passage_alone: bool; "
+                "self_check_passed: bool.\n"
                 "JSON schema:\n"
                 '{"question": str, "reference_answer": str, "evidence_quotes": [str], '
-                '"specificity": int, "answerable_from_passage_alone": bool}'
+                '"specificity": int, "answerable_from_passage_alone": bool, '
+                '"self_check_passed": bool}'
             ),
         },
     ]
@@ -354,23 +377,39 @@ def _multi_doc_v2_messages(pa: SampledPassage, pb: SampledPassage) -> list[dict[
             "content": (
                 f"Passage 1 ({pa.pmcid} - {pa.title}, {pa.year or 'n.d.'}):\n{pa.text}\n\n"
                 f"Passage 2 ({pb.pmcid} - {pb.title}, {pb.year or 'n.d.'}):\n{pb.text}\n\n"
-                "Create ONE self-contained clinical/scientific question about the SAME "
-                "named intervention, mechanism, or outcome discussed from two different "
-                "angles across Passage 1 and Passage 2 (for instance, efficacy/benefit from "
-                "one and adverse events, dosing constraints, or mechanism from the other).\n"
+                "Create ONE standalone, self-contained clinical/scientific question about the "
+                "SAME named condition, intervention/biomarker, and outcome discussed from two "
+                "angles across Passage 1 and Passage 2 (e.g., efficacy/benefit vs. adverse "
+                "events, dosing constraints, or mechanism).\n"
                 "Rules:\n"
                 "- Must genuinely require combining one specific fact from Passage 1 AND one "
                 "distinct fact from Passage 2.\n"
+                "- Explicitly NAME ALL THREE in the question: (1) the condition, "
+                "(2) the intervention/biomarker, and (3) the outcome.\n"
                 "- NEVER say 'compare the reviews', 'compare studies', 'Passage 1/2', "
-                "'the authors', 'the study', 'the review', 'the trial', or 'et al.'.\n"
-                "- Explicitly name the intervention, drug, biomarker, or condition.\n"
+                "'the study/studies', 'the trials', 'the reviews', 'the meta-analysis', "
+                "'the systematic review', 'in the/these/those studies/trials/papers', "
+                "'the included/analyzed studies', 'the authors', or 'et al.'.\n"
+                "- Examples (Good vs Bad):\n"
+                '  GOOD 1: "What motor UPDRS efficacy and orthostatic hypotension risks '
+                "are reported for rasagiline monotherapy in Parkinson's disease?\"\n"
+                '  GOOD 2: "How does subthalamic deep brain stimulation affect off-time '
+                "reduction alongside speech adverse events in advanced Parkinson's disease?\"\n"
+                '  BAD 1: "How do the reviews compare this drug in Parkinson\'s trials?" '
+                "(banned 'the reviews', unnamed drug/outcome)\n"
+                '  BAD 2: "What adverse effects did the included studies and Passage 2 find?" '
+                "(banned 'the included studies', 'Passage 2', unnamed condition/intervention)\n"
+                "- Mandatory self-check BEFORE emitting JSON: confirm the question names "
+                "condition, intervention, and outcome explicitly with zero banned wording; "
+                "rewrite if needed.\n"
                 "- reference_answer: at most 2 concise sentences synthesizing both facts.\n"
                 "- evidence_quotes_doc1: 1 exact verbatim quote from Passage 1.\n"
                 "- evidence_quotes_doc2: 1 exact verbatim quote from Passage 2.\n"
-                "- requires_both: bool; specificity: integer 1-5.\n"
+                "- requires_both: bool; specificity: integer 1-5; self_check_passed: bool.\n"
                 "JSON schema:\n"
                 '{"question": str, "reference_answer": str, "evidence_quotes_doc1": [str], '
-                '"evidence_quotes_doc2": [str], "requires_both": bool, "specificity": int}'
+                '"evidence_quotes_doc2": [str], "requires_both": bool, "specificity": int, '
+                '"self_check_passed": bool}'
             ),
         },
     ]
@@ -582,7 +621,8 @@ def generate_eval_candidates(
             continue
 
         if (
-            not out.answerable_from_passage_alone
+            not out.self_check_passed
+            or not out.answerable_from_passage_alone
             or out.specificity < 4
             or has_banned_deictic_phrase(out.question)
             or _sentence_count(out.reference_answer) > 2
@@ -661,9 +701,11 @@ def generate_eval_candidates(
             continue
 
         if (
-            not out_m.requires_both
+            not out_m.self_check_passed
+            or not out_m.requires_both
             or out_m.specificity < 4
             or has_banned_deictic_phrase(out_m.question)
+            or _COMPARE_REVIEWS_RE.search(out_m.question) is not None
         ):
             continue
 
@@ -936,17 +978,18 @@ def upgrade_eval_candidates(
     out_path: Path | None = None,
     llm_client: LLMClient,
     embedder: Embedder,
-    add_single_doc: int = 45,
-    add_multi_doc: int = 10,
-    target_unanswerable_hard: int = 24,
+    target_single_doc: int = STEP3C_TARGET_SINGLE_DOC,
+    target_multi_doc: int = STEP3C_TARGET_MULTI_DOC,
+    target_unanswerable_hard: int = STEP3C_TARGET_UNANSWERABLE_HARD,
     max_per_doc: int = 3,
     seed: int = 42,
     bypass_cache: bool = False,
 ) -> UpgradeSummary:
-    """Filter existing Step 3 candidates, add higher-bar single/multi/unanswerable_hard rows.
+    """Filter existing candidates and fill targets in priority order: hard -> multi -> single.
 
     Resumable across runs via ``data/cache/llm`` and an immutable Step 3 snapshot; stops
-    gracefully while saving progress if Groq's daily token budget reaches its reserve floor.
+    gracefully per model at its configured daily reserve while saving progress and
+    reporting remaining target counts.
     """
     target_out = out_path or candidates_path
     snap = snapshot_path or Path("data/cache/eval/candidates_step3_snapshot.jsonl")
@@ -1024,18 +1067,42 @@ def upgrade_eval_candidates(
             used_multi_pairs.add(pair)  # type: ignore[arg-type]
 
     def _score_self_contained(question: str) -> int:
-        out_sc, _ = llm_client.complete_json(
-            "judge",
-            _self_contained_messages(question),
-            _SelfContainedOut,
-            allow_failover=False,
-            bypass_cache=bypass_cache,
-            stop_on_token_budget=True,
-        )
+        # Run regex safety barrier strictly before any scorer LLM call
+        if has_banned_deictic_phrase(question):
+            return 1
+        msgs = _self_contained_messages(question)
+        if "self_contained" in llm_client.config.roles:
+            out_sc, _ = llm_client.complete_json(
+                "self_contained",
+                msgs,
+                _SelfContainedOut,
+                allow_failover=True,
+                bypass_cache=bypass_cache,
+                stop_on_token_budget=True,
+            )
+            return out_sc.score
+        try:
+            out_sc, _ = llm_client.complete_json_target(
+                "judge",
+                gemini_lite_target,
+                msgs,
+                _SelfContainedOut,
+                bypass_cache=bypass_cache,
+            )
+        except (DailyTokenBudgetExceededError, QuotaExhaustedError):
+            raise
+        except Exception:
+            out_sc, _ = llm_client.complete_json_target(
+                "judge",
+                groq_qwen_target,
+                msgs,
+                _SelfContainedOut,
+                bypass_cache=bypass_cache,
+            )
         return out_sc.score
 
     try:
-        # Phase A: Filter & relabel Step 3 baseline rows (drop failures, never edit)
+        # Phase A: Filter & relabel Step 3 baseline rows (regex always precedes LLM calls)
         for raw_cand in baseline_rows:
             if has_banned_deictic_phrase(raw_cand.question):
                 existing_regex_drops += 1
@@ -1059,7 +1126,6 @@ def upgrade_eval_candidates(
                 _register_kept(raw_cand.model_copy(update={"batch_tag": "step3"}))
                 continue
 
-            # single_doc / multi_doc checks: doc cap, dedupe, self-contained score >= 4
             distinct_docs = set(raw_cand.source_pmcids)
             if any(doc_candidate_counts[pm] >= max_per_doc for pm in distinct_docs):
                 doc_cap_drops += 1
@@ -1088,13 +1154,20 @@ def upgrade_eval_candidates(
                 raw_cand.model_copy(update={"batch_tag": "step3", "self_contained_score": score})
             )
 
-        # Preserve any already-generated Step 3b rows from an interrupted run
+        # Preserve valid previously generated Step 3b/3c rows while enforcing tightened filters
         for prev in resumed_step3b:
+            if has_banned_deictic_phrase(prev.question) or (
+                prev.type == "multi_doc" and _COMPARE_REVIEWS_RE.search(prev.question) is not None
+            ):
+                existing_regex_drops += 1
+                continue
             distinct_docs = set(prev.source_pmcids)
             if any(doc_candidate_counts[pm] >= max_per_doc for pm in distinct_docs):
+                doc_cap_drops += 1
                 continue
             q_vec = embedder.embed_query(prev.question)
             if _is_duplicate_question(q_vec, seen_question_vecs):
+                dedupe_drops += 1
                 continue
             _register_kept(prev)
 
@@ -1105,230 +1178,20 @@ def upgrade_eval_candidates(
                 idx += 1
             return f"cand_{idx:03d}"
 
-        have_new_single = sum(
-            1 for c in kept_candidates if c.batch_tag == "step3b" and c.type == "single_doc"
-        )
-        have_new_multi = sum(
-            1 for c in kept_candidates if c.batch_tag == "step3b" and c.type == "multi_doc"
-        )
-        have_new_hard = sum(
-            1
-            for c in kept_candidates
-            if c.batch_tag == "step3b" and c.subtype == "unanswerable_hard"
-        )
+        have_single = sum(1 for c in kept_candidates if c.type == "single_doc")
+        have_multi = sum(1 for c in kept_candidates if c.type == "multi_doc")
+        have_hard = sum(1 for c in kept_candidates if c.subtype == "unanswerable_hard")
 
-        # Sample candidate passages skipping generic and methodology-trivia sections first
-        sampled = sample_stratified_passages(
-            chunks,
-            docs_by_pmcid,
-            min_words=150,
-            max_words=350,
-            hard_floor_words=120,
-            max_per_doc=max_per_doc,
-            seed=seed + 101,
-            skip_methodology_headings=True,
-        )
-
-        # Phase B: +45 single_doc with improved prompt + self-contained filter
-        for passage in sampled:
-            if have_new_single >= add_single_doc:
-                break
-            if doc_candidate_counts[passage.pmcid] >= max_per_doc:
-                continue
-            # Avoid regenerating from an already-covered passage span
-            if any(
-                pm == passage.pmcid and max(passage.start, s0) < min(passage.end, s1)
-                for pm, s0, s1 in used_single_span_keys
-            ):
-                continue
-
-            try:
-                out, resp = llm_client.complete_json(
-                    "question_gen",
-                    _single_doc_v2_messages(passage),
-                    _SingleDocLLMOut,
-                    allow_failover=True,
-                    bypass_cache=bypass_cache,
-                    stop_on_token_budget=True,
-                )
-            except DailyTokenBudgetExceededError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Step 3b single_doc failed", extra={"pmcid": passage.pmcid, "err": str(exc)}
-                )
-                continue
-
-            q_text = out.question.strip()
-            if has_banned_deictic_phrase(q_text):
-                new_regex_drops += 1
-                continue
-            if (
-                not out.answerable_from_passage_alone
-                or out.specificity < 4
-                or _sentence_count(out.reference_answer) > 2
-            ):
-                continue
-
-            quote_attempts += 1
-            doc = docs_by_pmcid[passage.pmcid]
-            canon = canonical_by_pmcid[passage.pmcid]
-            spans: list[GoldSpan] = []
-            valid_quotes = True
-            for q_quote in out.evidence_quotes[:3]:
-                sp = _build_gold_span(q_quote, canon, doc)
-                if sp is None:
-                    valid_quotes = False
-                    break
-                spans.append(sp)
-            if not valid_quotes or not spans:
-                quote_drops += 1
-                continue
-
-            q_vec = embedder.embed_query(q_text)
-            if _is_duplicate_question(q_vec, seen_question_vecs):
-                dedupe_drops += 1
-                continue
-
-            sc_score = _score_self_contained(q_text)
-            if sc_score < 4:
-                new_sc_drops += 1
-                continue
-
-            have_new_single += 1
-            _register_kept(
-                CandidateRecord(
-                    id=_next_step3b_id(150),
-                    type="single_doc",
-                    batch_tag="step3b",
-                    question=q_text,
-                    reference_answer=out.reference_answer.strip(),
-                    evidence_quotes=[s.quote for s in spans],
-                    gold_spans=spans,
-                    source_pmcids=[doc.pmcid],
-                    source_titles=[doc.title],
-                    source_urls=[doc.article_url],
-                    corpus_sha256=corpus_sha256,
-                    specificity=out.specificity,
-                    self_contained_score=sc_score,
-                    answerable_from_passage_alone=True,
-                    generator_provider=resp.provider,
-                    generator_model=resp.model,
-                    failover_used=resp.failover_used,
-                )
-            )
-            if have_new_single % 10 == 0:
-                _write_candidates_atomic(kept_candidates, target_out)
-
-        # Phase C: +10 multi_doc (cosine 0.80-0.92, no compare-reviews phrasing)
-        remaining_passages = [p for p in sampled if doc_candidate_counts[p.pmcid] < max_per_doc]
-        pairs = select_multi_doc_pairs(
-            remaining_passages,
-            vector_index.embeddings,
-            min_similarity=0.80,
-            max_similarity=0.92,
-            max_pairs=max(add_multi_doc * 6, 60),
-            max_per_doc=max_per_doc,
-            existing_doc_counts=dict(doc_candidate_counts),
-            excluded_doc_pairs=used_multi_pairs,
-        )
-        for pa, pb, sim in pairs:
-            if have_new_multi >= add_multi_doc:
-                break
-            if (
-                doc_candidate_counts[pa.pmcid] >= max_per_doc
-                or doc_candidate_counts[pb.pmcid] >= max_per_doc
-            ):
-                continue
-
-            try:
-                out_m, resp_m = llm_client.complete_json(
-                    "question_gen",
-                    _multi_doc_v2_messages(pa, pb),
-                    _MultiDocLLMOut,
-                    allow_failover=True,
-                    bypass_cache=bypass_cache,
-                    stop_on_token_budget=True,
-                )
-            except DailyTokenBudgetExceededError:
-                raise
-            except Exception as exc:
-                logger.warning("Step 3b multi_doc failed", extra={"err": str(exc)})
-                continue
-
-            qm = out_m.question.strip()
-            if has_banned_deictic_phrase(qm) or _COMPARE_REVIEWS_RE.search(qm) is not None:
-                new_regex_drops += 1
-                continue
-            if not out_m.requires_both or out_m.specificity < 4:
-                continue
-
-            quote_attempts += 1
-            doc_a, doc_b = docs_by_pmcid[pa.pmcid], docs_by_pmcid[pb.pmcid]
-            spans_m: list[GoldSpan] = []
-            ok_a = True
-            for q_quote in out_m.evidence_quotes_doc1[:2]:
-                sp = _build_gold_span(q_quote, canonical_by_pmcid[pa.pmcid], doc_a)
-                if sp is None:
-                    ok_a = False
-                    break
-                spans_m.append(sp)
-            ok_b = True
-            for q_quote in out_m.evidence_quotes_doc2[:1]:
-                sp = _build_gold_span(q_quote, canonical_by_pmcid[pb.pmcid], doc_b)
-                if sp is None:
-                    ok_b = False
-                    break
-                spans_m.append(sp)
-            if not (ok_a and ok_b) or len(spans_m) < 2:
-                quote_drops += 1
-                continue
-
-            q_vec = embedder.embed_query(qm)
-            if _is_duplicate_question(q_vec, seen_question_vecs):
-                dedupe_drops += 1
-                continue
-
-            sc_score = _score_self_contained(qm)
-            if sc_score < 4:
-                new_sc_drops += 1
-                continue
-
-            have_new_multi += 1
-            _register_kept(
-                CandidateRecord(
-                    id=_next_step3b_id(150),
-                    type="multi_doc",
-                    batch_tag="step3b",
-                    question=qm,
-                    reference_answer=out_m.reference_answer.strip(),
-                    evidence_quotes=[s.quote for s in spans_m],
-                    gold_spans=spans_m,
-                    source_pmcids=[doc_a.pmcid, doc_b.pmcid],
-                    source_titles=[doc_a.title, doc_b.title],
-                    source_urls=[doc_a.article_url, doc_b.article_url],
-                    corpus_sha256=corpus_sha256,
-                    specificity=out_m.specificity,
-                    self_contained_score=sc_score,
-                    answerable_from_passage_alone=True,
-                    judge_note=f"pair_cosine={sim:.3f}",
-                    generator_provider=resp_m.provider,
-                    generator_model=resp_m.model,
-                    failover_used=resp_m.failover_used,
-                )
-            )
-            _write_candidates_atomic(kept_candidates, target_out)
-
-        # Phase D: 24 unanswerable_hard (top-15 dense + top-15 BM25 + 2 independent votes)
+        # Priority 1: unanswerable_hard (top-15 dense + top-15 BM25 + 2 independent votes)
         proposed_hard = [
             c.question
             for c in kept_candidates
             if c.subtype in {"unanswerable_hard", "unanswerable_ood"}
         ]
-        for _round_idx in range(8):
-            if have_new_hard >= target_unanswerable_hard:
+        for _round_idx in range(10):
+            if have_hard >= target_unanswerable_hard:
                 break
-            batch_size = min(10, max(target_unanswerable_hard - have_new_hard + 4, 6))
+            batch_size = min(10, max(target_unanswerable_hard - have_hard + 4, 6))
             batch_out, gen_resp = llm_client.complete_json(
                 "question_gen",
                 _unanswerable_hard_batch_messages(batch_size, proposed_hard),
@@ -1339,7 +1202,7 @@ def upgrade_eval_candidates(
                 max_tokens=2048,
             )
             for item in batch_out.questions:
-                if have_new_hard >= target_unanswerable_hard:
+                if have_hard >= target_unanswerable_hard:
                     break
                 q_text = item.question.strip()
                 if not q_text:
@@ -1370,7 +1233,7 @@ def upgrade_eval_candidates(
                         _DualVoteOut,
                         bypass_cache=bypass_cache,
                     )
-                except DailyTokenBudgetExceededError:
+                except (DailyTokenBudgetExceededError, QuotaExhaustedError):
                     raise
                 except Exception as exc:
                     logger.warning("unanswerable_hard gemini vote failed", extra={"err": str(exc)})
@@ -1380,7 +1243,7 @@ def upgrade_eval_candidates(
                 if v1.answered or v1_verified:
                     continue
 
-                # Vote 2: pinned Groq qwen fallback from llm.yaml (fit within 8K TPM/200K TPD)
+                # Vote 2: pinned Groq qwen fallback from llm.yaml
                 try:
                     v2, v2_resp = llm_client.complete_json_target(
                         "judge",
@@ -1391,7 +1254,7 @@ def upgrade_eval_candidates(
                         _DualVoteOut,
                         bypass_cache=bypass_cache,
                     )
-                except DailyTokenBudgetExceededError:
+                except (DailyTokenBudgetExceededError, QuotaExhaustedError):
                     raise
                 except Exception as exc:
                     logger.warning("unanswerable_hard qwen vote failed", extra={"err": str(exc)})
@@ -1419,7 +1282,7 @@ def upgrade_eval_candidates(
                         quote_verified=v2_verified,
                     ),
                 ]
-                have_new_hard += 1
+                have_hard += 1
                 _register_kept(
                     CandidateRecord(
                         id=_next_step3b_id(150),
@@ -1442,14 +1305,217 @@ def upgrade_eval_candidates(
                         failover_used=gen_resp.failover_used,
                     )
                 )
-                if have_new_hard % 4 == 0:
+                if have_hard % 4 == 0:
                     _write_candidates_atomic(kept_candidates, target_out)
 
-    except DailyTokenBudgetExceededError as exc:
+        # Sample candidate passages skipping generic and methodology-trivia headings
+        sampled = sample_stratified_passages(
+            chunks,
+            docs_by_pmcid,
+            min_words=150,
+            max_words=350,
+            hard_floor_words=120,
+            max_per_doc=max_per_doc,
+            seed=seed + 101,
+            skip_methodology_headings=True,
+        )
+
+        # Priority 2: multi_doc (cosine 0.80-0.92, no compare-reviews phrasing)
+        if have_multi < target_multi_doc:
+            remaining_passages = [p for p in sampled if doc_candidate_counts[p.pmcid] < max_per_doc]
+            pairs = select_multi_doc_pairs(
+                remaining_passages,
+                vector_index.embeddings,
+                min_similarity=0.80,
+                max_similarity=0.92,
+                max_pairs=max((target_multi_doc - have_multi) * 8, 80),
+                max_per_doc=max_per_doc,
+                existing_doc_counts=dict(doc_candidate_counts),
+                excluded_doc_pairs=used_multi_pairs,
+            )
+            for pa, pb, sim in pairs:
+                if have_multi >= target_multi_doc:
+                    break
+                if (
+                    doc_candidate_counts[pa.pmcid] >= max_per_doc
+                    or doc_candidate_counts[pb.pmcid] >= max_per_doc
+                ):
+                    continue
+
+                try:
+                    out_m, resp_m = llm_client.complete_json(
+                        "question_gen",
+                        _multi_doc_v2_messages(pa, pb),
+                        _MultiDocLLMOut,
+                        allow_failover=True,
+                        bypass_cache=bypass_cache,
+                        stop_on_token_budget=True,
+                    )
+                except (DailyTokenBudgetExceededError, QuotaExhaustedError):
+                    raise
+                except Exception as exc:
+                    logger.warning("Step 3b multi_doc failed", extra={"err": str(exc)})
+                    continue
+
+                qm = out_m.question.strip()
+                if has_banned_deictic_phrase(qm) or _COMPARE_REVIEWS_RE.search(qm) is not None:
+                    new_regex_drops += 1
+                    continue
+                if not out_m.self_check_passed or not out_m.requires_both or out_m.specificity < 4:
+                    continue
+
+                quote_attempts += 1
+                doc_a, doc_b = docs_by_pmcid[pa.pmcid], docs_by_pmcid[pb.pmcid]
+                spans_m: list[GoldSpan] = []
+                ok_a = True
+                for q_quote in out_m.evidence_quotes_doc1[:2]:
+                    sp = _build_gold_span(q_quote, canonical_by_pmcid[pa.pmcid], doc_a)
+                    if sp is None:
+                        ok_a = False
+                        break
+                    spans_m.append(sp)
+                ok_b = True
+                for q_quote in out_m.evidence_quotes_doc2[:1]:
+                    sp = _build_gold_span(q_quote, canonical_by_pmcid[pb.pmcid], doc_b)
+                    if sp is None:
+                        ok_b = False
+                        break
+                    spans_m.append(sp)
+                if not (ok_a and ok_b) or len(spans_m) < 2:
+                    quote_drops += 1
+                    continue
+
+                q_vec = embedder.embed_query(qm)
+                if _is_duplicate_question(q_vec, seen_question_vecs):
+                    dedupe_drops += 1
+                    continue
+
+                sc_score = _score_self_contained(qm)
+                if sc_score < 4:
+                    new_sc_drops += 1
+                    continue
+
+                have_multi += 1
+                _register_kept(
+                    CandidateRecord(
+                        id=_next_step3b_id(150),
+                        type="multi_doc",
+                        batch_tag="step3b",
+                        question=qm,
+                        reference_answer=out_m.reference_answer.strip(),
+                        evidence_quotes=[s.quote for s in spans_m],
+                        gold_spans=spans_m,
+                        source_pmcids=[doc_a.pmcid, doc_b.pmcid],
+                        source_titles=[doc_a.title, doc_b.title],
+                        source_urls=[doc_a.article_url, doc_b.article_url],
+                        corpus_sha256=corpus_sha256,
+                        specificity=out_m.specificity,
+                        self_contained_score=sc_score,
+                        answerable_from_passage_alone=True,
+                        judge_note=f"pair_cosine={sim:.3f}",
+                        generator_provider=resp_m.provider,
+                        generator_model=resp_m.model,
+                        failover_used=resp_m.failover_used,
+                    )
+                )
+                _write_candidates_atomic(kept_candidates, target_out)
+
+        # Priority 3: single_doc up to target_single_doc
+        for passage in sampled:
+            if have_single >= target_single_doc:
+                break
+            if doc_candidate_counts[passage.pmcid] >= max_per_doc:
+                continue
+            if any(
+                pm == passage.pmcid and max(passage.start, s0) < min(passage.end, s1)
+                for pm, s0, s1 in used_single_span_keys
+            ):
+                continue
+
+            try:
+                out, resp = llm_client.complete_json(
+                    "question_gen",
+                    _single_doc_v2_messages(passage),
+                    _SingleDocLLMOut,
+                    allow_failover=True,
+                    bypass_cache=bypass_cache,
+                    stop_on_token_budget=True,
+                )
+            except (DailyTokenBudgetExceededError, QuotaExhaustedError):
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Step 3b single_doc failed", extra={"pmcid": passage.pmcid, "err": str(exc)}
+                )
+                continue
+
+            q_text = out.question.strip()
+            if has_banned_deictic_phrase(q_text):
+                new_regex_drops += 1
+                continue
+            if (
+                not out.self_check_passed
+                or not out.answerable_from_passage_alone
+                or out.specificity < 4
+                or _sentence_count(out.reference_answer) > 2
+            ):
+                continue
+
+            quote_attempts += 1
+            doc = docs_by_pmcid[passage.pmcid]
+            canon = canonical_by_pmcid[passage.pmcid]
+            spans: list[GoldSpan] = []
+            valid_quotes = True
+            for q_quote in out.evidence_quotes[:3]:
+                sp = _build_gold_span(q_quote, canon, doc)
+                if sp is None:
+                    valid_quotes = False
+                    break
+                spans.append(sp)
+            if not valid_quotes or not spans:
+                quote_drops += 1
+                continue
+
+            q_vec = embedder.embed_query(q_text)
+            if _is_duplicate_question(q_vec, seen_question_vecs):
+                dedupe_drops += 1
+                continue
+
+            sc_score = _score_self_contained(q_text)
+            if sc_score < 4:
+                new_sc_drops += 1
+                continue
+
+            have_single += 1
+            _register_kept(
+                CandidateRecord(
+                    id=_next_step3b_id(150),
+                    type="single_doc",
+                    batch_tag="step3b",
+                    question=q_text,
+                    reference_answer=out.reference_answer.strip(),
+                    evidence_quotes=[s.quote for s in spans],
+                    gold_spans=spans,
+                    source_pmcids=[doc.pmcid],
+                    source_titles=[doc.title],
+                    source_urls=[doc.article_url],
+                    corpus_sha256=corpus_sha256,
+                    specificity=out.specificity,
+                    self_contained_score=sc_score,
+                    answerable_from_passage_alone=True,
+                    generator_provider=resp.provider,
+                    generator_model=resp.model,
+                    failover_used=resp.failover_used,
+                )
+            )
+            if have_single % 10 == 0:
+                _write_candidates_atomic(kept_candidates, target_out)
+
+    except (DailyTokenBudgetExceededError, QuotaExhaustedError) as exc:
         stopped_due_to_budget = True
         stop_reason = str(exc)
         logger.warning(
-            "Stopping eval-upgrade gracefully at Groq daily token budget floor",
+            "Stopping eval-upgrade gracefully at model quota/budget reserve",
             extra={"reason": stop_reason, "kept": len(kept_candidates)},
         )
 
@@ -1458,6 +1524,11 @@ def upgrade_eval_candidates(
     counts_by_subtype = dict(
         defaultdict(int, Counter(c.subtype for c in kept_candidates if c.subtype))
     )
+    remaining_targets = {
+        "unanswerable_hard": max(0, target_unanswerable_hard - have_hard),
+        "multi_doc": max(0, target_multi_doc - have_multi),
+        "single_doc": max(0, target_single_doc - have_single),
+    }
     drop_rate = round(quote_drops / quote_attempts, 4) if quote_attempts > 0 else 0.0
     return UpgradeSummary(
         output_path=target_out,
@@ -1474,4 +1545,5 @@ def upgrade_eval_candidates(
         dedupe_drops=dedupe_drops,
         stopped_due_to_budget=stopped_due_to_budget,
         stop_reason=stop_reason,
+        remaining_targets=remaining_targets,
     )

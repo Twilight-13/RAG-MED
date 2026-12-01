@@ -46,18 +46,25 @@ The official Rate Limits page (`https://ai.google.dev/gemini-api/docs/rate-limit
   - Unsupported OpenAI parameters (`logprobs`, `logit_bias`, `top_logprobs`, `messages[].name`, `n != 1`) are never sent; `temperature=0` is accepted (`1e-8` internally on Groq).
 
 ### Active Free-Plan Models & Published Rate Limits
-Verified on `2026-11-30` from `https://console.groq.com/docs/models` and `https://console.groq.com/docs/rate-limits`:
+Verified on `2026-11-30` and re-checked on `2026-12-01` from `https://console.groq.com/docs/models`, `https://console.groq.com/docs/rate-limits`, and `https://console.groq.com/docs/reasoning`:
+- **Per-model vs. organization limits finding (`https://console.groq.com/docs/rate-limits`, accessed `2026-12-01`):**
+  - Under **Understanding Rate Limits**, Groq states: *"Rate limits apply at the organization level, not individual users. You can hit any limit type depending on which threshold you reach first."*
+  - Groq's **Rate Limits** table is indexed per **`MODEL ID`** (giving each model its own RPM, RPD, TPM, TPD, ASH, and ASD quotas—e.g., separate Free Plan rows for `openai/gpt-oss-120b` and `qwen/qwen3.8-27b`), without stating a cross-model daily token pool in prose. The page does not state an explicit Free Plan RPD/TPD reset clock (only illustrative `x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens` headers).
+  - Accordingly, `ProviderRateLimiter`, `LLMClient` daily tracking, `logs/llm_calls.jsonl` log seeding, and the `10%` TPD reserve guard are keyed by **`(provider, model)`** (matching both Groq's per-`MODEL ID` table and Gemini's `PerProjectPerModel-FreeTier` quotas) and inspectable offline via `make llm-usage`.
+- **Reasoning effort & format (`https://console.groq.com/docs/reasoning`, accessed `2026-12-01`):**
+  - `openai/gpt-oss-120b` (and `openai/gpt-oss-20b`) supports `reasoning_effort` in `{"low", "medium", "high"}` (default `"medium"`) and does **not** support `reasoning_format` (reasoning is returned separately). We set `reasoning_effort: "low"` on `openai/gpt-oss-120b` for `question_gen`, `judge`, and `answerer` fallback to curb reasoning token usage.
+  - `qwen/qwen3.8-27b` supports `reasoning_effort` in `{"none", "default", "low", "medium", "high"}`, where `"default"` / `"none"` returns **zero reasoning tokens** (*"On Groq, Qwen 3.8 27B does not return reasoning tokens at this setting"*), and JSON mode rejects `reasoning_format: "raw"` with HTTP 400. We leave `qwen/qwen3.8-27b` at default (`unset`) so it consumes zero reasoning tokens.
 - **Note on legacy Llama models:** `llama-3.1-8b-instant` and `llama-3.3-70b-versatile` are now marked **Enterprise · Contact Sales** and do **not** appear in Groq's Free Plan limits table.
 - **Active Free Plan text/reasoning models & exact published Free Plan limits:**
 
 | Model ID | Status | RPM | RPD | TPM | TPD | Notes |
 |---|---|---:|---:|---:|---:|---|
-| **`openai/gpt-oss-120b`** | Production | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; reasoning model (`max_tokens >= 512` needed for JSON) |
+| **`openai/gpt-oss-120b`** | Production | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; `reasoning_effort: "low"` configured (`medium` default) |
 | `openai/gpt-oss-20b` | Production | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; 1,000 t/s |
-| `qwen/qwen3.8-27b` | Preview | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; evaluation only |
+| `qwen/qwen3.8-27b` | Preview | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; zero reasoning tokens at Groq `default` |
 | `openai/gpt-oss-safeguard-20b` | Preview | 3 | 1,000 | 2,000 | 200,000 | Safety/classification |
 
-- **Conservative configurable defaults in `configs/llm.yaml`:** `rpm: 25` (< 30 RPM), `rpd: 950` (< 1,000 RPD), `tpm: 7500` (< 8,000 TPM, enforced via rolling 60-second token pacing so large judge prompts do not burst over 8K TPM), `tpd: 200000`, `tpd_stop_reserve_fraction: 0.10` (tracks daily Groq tokens in `ProviderRateLimiter` seeded from `logs/llm_calls.jsonl` and stops gracefully when under 10% (`<= 20,000`) of the daily budget remains). Live `/openai/v1/models` and chat-completions check on `2026-12-01` re-confirmed `qwen/qwen3.8-27b` (`200 OK` JSON).
+- **Conservative configurable defaults in `configs/llm.yaml`:** Per-model limits under `providers.groq.models` default to `rpm: 25` (< 30 RPM), `rpd: 950` (< 1,000 RPD), `tpm: 7500` (< 8,000 TPM rolling 60s window), `tpd: 200000`, `tpd_stop_reserve_fraction: 0.10` (each Groq model stops independently when under 10% (`<= 20,000`) of its daily budget remains). Live `/openai/v1/models` and chat-completions check on `2026-12-01` re-confirmed `qwen/qwen3.8-27b` (`200 OK` JSON).
 
 ---
 
@@ -65,9 +72,10 @@ Verified on `2026-11-30` from `https://console.groq.com/docs/models` and `https:
 
 | Role | Primary Provider / Model | Fallback | Rationale |
 |---|---|---|---|
-| `question_gen` | `groq` / `openai/gpt-oss-120b` | `gemini` / `gemini-3.5-flash-lite` | Higher-capability 120B generator for clinically sharp eval candidates (`tpd` tracked with 10% reserve guard + cache resume) |
-| `judge` | `groq` / `openai/gpt-oss-120b` | `groq` / `qwen/qwen3.8-27b` | Cross-family judge vs. Gemini `answerer`; dual-vote unanswerable verification pairs pinned `gemini-3.5-flash-lite` + pinned `qwen/qwen3.8-27b`; pooled evidence pins `gemini-3.5-flash-lite` to preserve Groq TPD |
-| `answerer` | `gemini` / `gemini-3.5-flash-lite` | `groq` / `openai/gpt-oss-120b` | Gemini primary (`>20 RPD`, `<1s`) with cross-provider Groq fallback for live demo uptime |
+| `question_gen` | `groq` / `openai/gpt-oss-120b` (`reasoning_effort="low"`) | `gemini` / `gemini-3.5-flash-lite` | Higher-capability 120B generator for clinically sharp eval candidates; per-model TPD reserve stop + cache resume |
+| `judge` | `groq` / `openai/gpt-oss-120b` (`reasoning_effort="low"`) | `groq` / `qwen/qwen3.8-27b` | Cross-family judge vs. Gemini `answerer`; dual-vote unanswerable verification pairs pinned `gemini-3.5-flash-lite` + pinned `qwen/qwen3.8-27b`; pooled evidence pins `gemini-3.5-flash-lite` |
+| `self_contained` | `gemini` / `gemini-3.5-flash-lite` | `groq` / `qwen/qwen3.8-27b` | Moves self-containedness scoring (`1–5`) off `openai/gpt-oss-120b` to spare Groq `gpt-oss` TPD |
+| `answerer` | `gemini` / `gemini-3.5-flash-lite` | `groq` / `openai/gpt-oss-120b` (`reasoning_effort="low"`) | Gemini primary (`>20 RPD`, `<1s`) with cross-provider Groq fallback for live demo uptime |
 
 - **Eval & Experiment pinning:** Failover is **disabled** (`allow_failover=False`) for evaluation and experiment runs; every output row records exact `provider` and `model` (and sets a `failover_used` flag if a failover ever occurs).
 - **Live Demo:** Failover is **enabled** (`allow_failover=True`) on HTTP `429`, `5xx`, timeouts, or quota exhaustion.
@@ -83,5 +91,6 @@ Verified on `2026-11-30` from `https://console.groq.com/docs/models` and `https:
 | Gemini API Rate Limits | https://ai.google.dev/gemini-api/docs/rate-limits | 2026-11-30 |
 | Groq OpenAI Compatibility | https://console.groq.com/docs/openai | 2026-11-30 |
 | Groq Models Reference | https://console.groq.com/docs/models | 2026-11-30 |
-| Groq Free Plan Rate Limits | https://console.groq.com/docs/rate-limits | 2026-11-30 |
+| Groq Free Plan Rate Limits | https://console.groq.com/docs/rate-limits | 2026-12-01 |
+| Groq Reasoning Documentation | https://console.groq.com/docs/reasoning | 2026-12-01 |
 | Groq Structured Outputs | https://console.groq.com/docs/structured-outputs | 2026-11-30 |

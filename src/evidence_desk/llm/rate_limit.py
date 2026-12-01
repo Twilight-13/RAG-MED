@@ -1,4 +1,4 @@
-"""Per-provider RPM, TPM, and RPD rate limiter."""
+"""Per-(provider, model) RPM, TPM, RPD, and TPD rate limiter."""
 
 import threading
 import time
@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 
 class QuotaExhaustedError(RuntimeError):
-    """Raised when a provider's configured daily request cap or quota is exhausted."""
+    """Raised when a model's configured daily request cap or quota is exhausted."""
 
 
 class DailyTokenBudgetExceededError(QuotaExhaustedError):
@@ -17,7 +17,7 @@ class DailyTokenBudgetExceededError(QuotaExhaustedError):
 
 
 @dataclass
-class _ProviderBudgetState:
+class _ModelBudgetState:
     rpm_window: deque[float] = field(default_factory=deque)
     tpm_window: deque[tuple[float, int]] = field(default_factory=deque)
     day_key: str = ""
@@ -25,8 +25,12 @@ class _ProviderBudgetState:
     daily_tokens: int = 0
 
 
+def _bucket_label(provider: str, model: str) -> str:
+    return f"{provider}/{model}" if model else provider
+
+
 class ProviderRateLimiter:
-    """Thread-safe per-provider rate limiter enforcing RPM, TPM, and RPD limits."""
+    """Thread-safe per-(provider, model) rate limiter enforcing RPM, TPM, RPD, and TPD."""
 
     def __init__(
         self,
@@ -38,14 +42,19 @@ class ProviderRateLimiter:
         self._sleep = sleep_fn
         self._day_fn = day_fn or (lambda: datetime.now(tz=UTC).date().isoformat())
         self._lock = threading.Lock()
-        self._states: dict[str, _ProviderBudgetState] = {}
+        self._states: dict[tuple[str, str], _ModelBudgetState] = {}
 
-    def _get_state(self, provider: str) -> _ProviderBudgetState:
+    def current_day(self) -> str:
+        """Return today's date string according to this limiter's clock/day function."""
+        return self._day_fn()
+
+    def _get_state(self, provider: str, model: str = "") -> _ModelBudgetState:
         today = self._day_fn()
-        state = self._states.get(provider)
+        key = (provider, model)
+        state = self._states.get(key)
         if state is None:
-            state = _ProviderBudgetState(day_key=today)
-            self._states[provider] = state
+            state = _ModelBudgetState(day_key=today)
+            self._states[key] = state
         elif state.day_key != today:
             state.day_key = today
             state.daily_requests = 0
@@ -54,27 +63,50 @@ class ProviderRateLimiter:
             state.tpm_window.clear()
         return state
 
-    def seed_daily_count(self, provider: str, count: int) -> None:
-        """Seed today's request count from persisted logs so restarts honor daily caps."""
+    def seed_daily_count(self, provider: str, count: int, model: str = "") -> None:
+        """Seed today's request count from persisted logs for ``(provider, model)``."""
         with self._lock:
-            state = self._get_state(provider)
-            state.daily_requests = max(state.daily_requests, count)
+            state = self._get_state(provider, model)
+            state.daily_requests = max(state.daily_requests, max(0, count))
 
-    def seed_daily_tokens(self, provider: str, tokens: int) -> None:
-        """Seed today's token total from persisted logs so restarts honor daily budgets."""
+    def seed_daily_tokens(self, provider: str, tokens: int, model: str = "") -> None:
+        """Seed today's token total from persisted logs for ``(provider, model)``."""
         with self._lock:
-            state = self._get_state(provider)
+            state = self._get_state(provider, model)
             state.daily_tokens = max(state.daily_tokens, max(0, tokens))
 
-    def get_daily_usage(self, provider: str) -> tuple[int, int]:
-        """Return ``(daily_requests, daily_tokens)`` for ``provider`` on the current day."""
+    def get_daily_usage(self, provider: str, model: str = "") -> tuple[int, int]:
+        """Return ``(daily_requests, daily_tokens)`` for ``(provider, model)`` today."""
         with self._lock:
-            state = self._get_state(provider)
+            state = self._get_state(provider, model)
             return state.daily_requests, state.daily_tokens
+
+    def get_provider_daily_usage(self, provider: str) -> tuple[int, int]:
+        """Return summed ``(daily_requests, daily_tokens)`` across all models of ``provider``."""
+        with self._lock:
+            matching_keys = [k for k in self._states if k[0] == provider]
+            total_reqs = 0
+            total_toks = 0
+            for _, mod in matching_keys:
+                st = self._get_state(provider, mod)
+                total_reqs += st.daily_requests
+                total_toks += st.daily_tokens
+            return total_reqs, total_toks
+
+    def list_tracked_models(self) -> list[tuple[str, str]]:
+        """Return sorted ``(provider, model)`` keys currently tracked today."""
+        with self._lock:
+            today = self._day_fn()
+            return sorted(
+                (prov, mod)
+                for (prov, mod), state in self._states.items()
+                if state.day_key == today and mod
+            )
 
     def acquire(
         self,
         provider: str,
+        model: str = "",
         *,
         rpm: int,
         rpd: int,
@@ -83,21 +115,22 @@ class ProviderRateLimiter:
         tpd_stop_reserve_fraction: float = 0.0,
         estimated_tokens: int = 0,
     ) -> None:
-        """Wait for RPM/TPM headroom and consume one request slot under RPD/TPD."""
+        """Wait for RPM/TPM headroom and consume one request slot for ``(provider, model)``."""
         est_tok = max(0, estimated_tokens)
+        label = _bucket_label(provider, model)
         while True:
             sleep_for = 0.0
             with self._lock:
-                state = self._get_state(provider)
+                state = self._get_state(provider, model)
                 if state.daily_requests >= rpd:
                     raise QuotaExhaustedError(
-                        f"Provider '{provider}' reached configured daily request cap ({rpd} RPD)"
+                        f"{label} reached configured daily request cap ({rpd} RPD)"
                     )
                 if tpd is not None and tpd > 0:
                     remaining = tpd - state.daily_tokens
                     if remaining <= (tpd * tpd_stop_reserve_fraction):
                         raise DailyTokenBudgetExceededError(
-                            f"Provider '{provider}' daily token budget low: "
+                            f"{label} daily token budget low: "
                             f"{state.daily_tokens}/{tpd} tokens used "
                             f"(<= {tpd_stop_reserve_fraction:.0%} remaining)"
                         )
@@ -114,7 +147,6 @@ class ProviderRateLimiter:
 
                 used_tokens = sum(tok for _, tok in state.tpm_window)
                 if est_tok > 0 and state.tpm_window and (used_tokens + est_tok) > tpm:
-                    # Release enough oldest token entries to fit est_tok
                     needed = (used_tokens + est_tok) - tpm
                     freed = 0
                     for ts, tok in state.tpm_window:
@@ -133,14 +165,19 @@ class ProviderRateLimiter:
             self._sleep(sleep_for)
 
     def record_actual_tokens(
-        self, provider: str, actual_tokens: int, estimated_tokens: int
+        self,
+        provider: str,
+        actual_tokens: int,
+        estimated_tokens: int,
+        *,
+        model: str = "",
     ) -> None:
-        """Reconcile the reserved TPM entry and accumulate daily_tokens from response usage."""
+        """Reconcile reserved TPM entry and accumulate ``daily_tokens`` per model."""
         est = max(0, estimated_tokens)
         if actual_tokens <= 0 and est <= 0:
             return
         with self._lock:
-            state = self._get_state(provider)
+            state = self._get_state(provider, model)
             if actual_tokens > 0:
                 state.daily_tokens += actual_tokens
             if actual_tokens > 0 and est > 0:
@@ -153,8 +190,8 @@ class ProviderRateLimiter:
             if delta > 0:
                 state.tpm_window.append((self._clock(), delta))
 
-    def mark_exhausted(self, provider: str, rpd: int) -> None:
-        """Mark provider daily quota exhausted when provider reports hard quota failure."""
+    def mark_exhausted(self, provider: str, rpd: int, *, model: str = "") -> None:
+        """Mark ``(provider, model)`` daily quota exhausted on hard provider quota failure."""
         with self._lock:
-            state = self._get_state(provider)
+            state = self._get_state(provider, model)
             state.daily_requests = max(state.daily_requests, rpd)

@@ -11,7 +11,7 @@ INDEX ?= section_256
 K ?= 5
 MODE ?= hybrid
 
-.PHONY: install lint test ingest-sample ingest-full corpus-report build-index search eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize
+.PHONY: install lint test ingest-sample ingest-full corpus-report build-index search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize
 
 install:
 	$(SYS_PYTHON) -c "import pathlib, venv; pathlib.Path('.venv').exists() or venv.create('.venv', with_pip=True)"
@@ -39,6 +39,9 @@ build-index:
 
 search:
 	"$(VENV_PYTHON)" -m evidence_desk search --index "$(INDEX)" --query "$(Q)" --k $(K) --mode $(MODE)
+
+llm-usage:
+	"$(VENV_PYTHON)" -m evidence_desk llm-usage
 
 eval-generate:
 	"$(VENV_PYTHON)" -m evidence_desk eval-generate
