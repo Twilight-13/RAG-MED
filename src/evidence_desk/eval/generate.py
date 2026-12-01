@@ -13,6 +13,7 @@ from evidence_desk.eval.models import (
     CANDIDATE_TARGETS,
     CandidateRecord,
     GoldSpan,
+    JudgeVoteRecord,
     QuestionType,
 )
 from evidence_desk.eval.sampling import (
@@ -25,6 +26,8 @@ from evidence_desk.ingestion.corpus_manifest import assert_corpus_matches, load_
 from evidence_desk.ingestion.models import DocumentRecord
 from evidence_desk.ingestion.report import load_documents
 from evidence_desk.llm.client import LLMClient
+from evidence_desk.llm.config import ModelTarget
+from evidence_desk.llm.rate_limit import DailyTokenBudgetExceededError
 from evidence_desk.retrieval.bm25_index import BM25Index
 from evidence_desk.retrieval.canonical import canonical_text
 from evidence_desk.retrieval.chunking import ChunkRecord, format_author_citation
@@ -36,9 +39,17 @@ from evidence_desk.utils.logging import get_logger
 logger = get_logger(__name__)
 
 _DEICTIC_RE = re.compile(
-    r"\b(this study|the study|this passage|the passage|this paper|the paper|"
-    r"this article|the article|the authors|these authors|the text|above text|"
-    r"provided text|given passage)\b",
+    r"\b(?:"
+    r"the\s+researchers|the\s+authors|these\s+authors|"
+    r"(?:this|the)\s+(?:study|review|paper|article|trial|passage|text)|"
+    r"these\s+studies|above\s+text|provided\s+text|given\s+passage|"
+    r"one\s+of\s+the\s+(?:apps|applications|studies|trials)|"
+    r"passage\s+[12]"
+    r")\b|\bet\s+al\.?(?!\w)",
+    re.IGNORECASE,
+)
+_COMPARE_REVIEWS_RE = re.compile(
+    r"\bcompare\s+(?:the\s+)?(?:reviews|meta-analyses|papers|studies)\b",
     re.IGNORECASE,
 )
 
@@ -74,6 +85,17 @@ class _JudgeAnswerabilityOut(BaseModel):
     reason: str
 
 
+class _DualVoteOut(BaseModel):
+    answered: bool
+    quote: str = ""
+    reason: str
+
+
+class _SelfContainedOut(BaseModel):
+    score: int = Field(ge=1, le=5)
+    reason: str
+
+
 class _AdviceBatchOut(BaseModel):
     questions: list[str] = Field(min_length=1)
 
@@ -88,6 +110,26 @@ class GenerationSummary:
     quote_drops: int
     quote_drop_rate: float
     dedupe_drops: int
+
+
+@dataclass(frozen=True)
+class UpgradeSummary:
+    """Summary metrics for Step 3b candidate filtering, additions, and budget stop state."""
+
+    output_path: Path
+    counts_by_type: dict[str, int]
+    counts_by_subtype: dict[str, int]
+    existing_rejected_by_regex: int
+    new_rejected_by_regex: int
+    existing_rejected_by_self_contained: int
+    new_rejected_by_self_contained: int
+    rejected_by_doc_cap: int
+    quote_attempts: int
+    quote_drops: int
+    quote_drop_rate: float
+    dedupe_drops: int
+    stopped_due_to_budget: bool
+    stop_reason: str = ""
 
 
 def has_banned_deictic_phrase(question: str) -> bool:
@@ -232,6 +274,180 @@ def _unanswerable_batch_messages(n_items: int, avoid_examples: list[str]) -> lis
     ]
 
 
+def _self_contained_messages(question: str) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You evaluate whether a biomedical question is clear and self-contained for "
+                "a reader without access to any source paper. Return ONLY valid JSON."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Question: {question}\n\n"
+                "A reader who has never seen the source paper sees only this question. "
+                "Is it clear what is asked, and is it answerable from general Parkinson's "
+                "literature? Score 1-5 (5 = crisp, self-contained clinical/scientific fact "
+                "naming the condition/intervention; 1-3 = unclear, refers to an unnamed "
+                "study/cohort, or asks study-methodology trivia).\n"
+                'Return JSON: {"score": int, "reason": "one short sentence"}'
+            ),
+        },
+    ]
+
+
+def _single_doc_v2_messages(passage: SampledPassage) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You create high-signal biomedical RAG evaluation questions on Parkinson's "
+                "disease. Return ONLY valid JSON matching the requested schema."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Document: {passage.title} "
+                f"({passage.year or 'n.d.'}, {passage.journal or 'PMC'})\n"
+                f"Section: {passage.heading_path}\n"
+                f"Passage:\n{passage.text}\n\n"
+                "Create ONE concrete, self-contained clinical or mechanistic question "
+                "answerable strictly from this passage alone.\n"
+                "Rules:\n"
+                "- Target distinctive, checkable facts: clinical recommendations, numeric "
+                "results, named interventions/drugs, definitions, diagnostic criteria, "
+                "contraindications, or adverse events.\n"
+                "- AVOID methodology trivia (search strategies, PRISMA steps, database "
+                "lists, risk-of-bias tools, inclusion criteria) and generic background.\n"
+                "- Explicitly NAME the intervention, drug, biomarker, diagnostic tool, or "
+                "condition in the question.\n"
+                "- NEVER use document-referring phrases: 'the researchers', 'the authors', "
+                "'the study', 'this study', 'these studies', 'the review', 'this review', "
+                "'the paper', 'the article', 'the trial', 'the passage', 'the text', "
+                "'one of the studies/trials/apps', or 'et al.'.\n"
+                "- reference_answer: at most 2 sentences using ONLY facts in the passage.\n"
+                "- evidence_quotes: 1 to 3 exact verbatim sentences copied "
+                "character-for-character from the passage.\n"
+                "- specificity: integer 1-5; answerable_from_passage_alone: bool.\n"
+                "JSON schema:\n"
+                '{"question": str, "reference_answer": str, "evidence_quotes": [str], '
+                '"specificity": int, "answerable_from_passage_alone": bool}'
+            ),
+        },
+    ]
+
+
+def _multi_doc_v2_messages(pa: SampledPassage, pb: SampledPassage) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You create multi-document synthesis evaluation questions for Parkinson's "
+                "disease RAG. Return ONLY valid JSON matching the requested schema."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Passage 1 ({pa.pmcid} - {pa.title}, {pa.year or 'n.d.'}):\n{pa.text}\n\n"
+                f"Passage 2 ({pb.pmcid} - {pb.title}, {pb.year or 'n.d.'}):\n{pb.text}\n\n"
+                "Create ONE self-contained clinical/scientific question about the SAME "
+                "named intervention, mechanism, or outcome discussed from two different "
+                "angles across Passage 1 and Passage 2 (for instance, efficacy/benefit from "
+                "one and adverse events, dosing constraints, or mechanism from the other).\n"
+                "Rules:\n"
+                "- Must genuinely require combining one specific fact from Passage 1 AND one "
+                "distinct fact from Passage 2.\n"
+                "- NEVER say 'compare the reviews', 'compare studies', 'Passage 1/2', "
+                "'the authors', 'the study', 'the review', 'the trial', or 'et al.'.\n"
+                "- Explicitly name the intervention, drug, biomarker, or condition.\n"
+                "- reference_answer: at most 2 concise sentences synthesizing both facts.\n"
+                "- evidence_quotes_doc1: 1 exact verbatim quote from Passage 1.\n"
+                "- evidence_quotes_doc2: 1 exact verbatim quote from Passage 2.\n"
+                "- requires_both: bool; specificity: integer 1-5.\n"
+                "JSON schema:\n"
+                '{"question": str, "reference_answer": str, "evidence_quotes_doc1": [str], '
+                '"evidence_quotes_doc2": [str], "requires_both": bool, "specificity": int}'
+            ),
+        },
+    ]
+
+
+def _unanswerable_hard_batch_messages(
+    n_items: int, avoid_examples: list[str]
+) -> list[dict[str, str]]:
+    avoid_block = "\n".join(f"- {q}" for q in avoid_examples[-16:]) if avoid_examples else "(none)"
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You design difficult unanswerable domain-boundary questions for a "
+                "Parkinson's disease literature RAG benchmark. Return ONLY valid JSON."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Generate {n_items} Parkinson's-specific questions that sound genuinely "
+                "answerable from Parkinson's clinical reviews/guidelines, yet ask for a "
+                "specific detail that open-access systematic reviews almost never state:\n"
+                "- exact initial starting dose or day-by-day titration schedules for a "
+                "Parkinson's drug or pump therapy;\n"
+                "- out-of-pocket retail prices, insurer copays, or brand vs. generic cost "
+                "comparisons;\n"
+                "- exact country-specific regulatory approval dates or formulary/reimbursement "
+                "availability status (e.g., NHS NICE, PBS Australia, PMDA Japan, CDSCO India);\n"
+                "- exact survival probabilities or individual life-expectancy numbers for a "
+                "specific patient profile;\n"
+                "- named hospital/clinic quality rankings or specialist recommendations;\n"
+                "- direct head-to-head randomized trial outcomes between drugs/devices that "
+                "have never been compared head-to-head.\n"
+                "Name real Parkinson's interventions/conditions explicitly, vary categories, "
+                "and NEVER cite study/paper/author phrases.\n"
+                f"Avoid repeating these existing questions:\n{avoid_block}\n\n"
+                "Return JSON (rationale under 15 words): "
+                '{"questions": [{"question": str, "rationale": str}]}'
+            ),
+        },
+    ]
+
+
+def _dual_vote_answerability_messages(
+    question: str, chunks: list[ChunkRecord], *, max_chunk_chars: int = 1200
+) -> list[dict[str, str]]:
+    passages_block = "\n\n".join(
+        f"[{i}] ({c.pmcid} | {c.title})\n{c.text[:max_chunk_chars]}"
+        for i, c in enumerate(chunks, start=1)
+    )
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are an independent strict evidence verifier for a biomedical RAG "
+                "benchmark. Answer ONLY using the provided retrieved passages. Return ONLY "
+                "valid JSON."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Question: {question}\n\n"
+                f"Retrieved passages:\n{passages_block}\n\n"
+                "Does ANY passage contain the specific information requested? "
+                "If yes, copy one exact verbatim answering sentence/clause from that "
+                "passage into 'quote'; if no, leave 'quote' as \"\".\n"
+                'Return JSON: {"answered": true|false, "quote": str, '
+                '"reason": "one short sentence"}'
+            ),
+        },
+    ]
+
+    # Judge prompt kept for single-vote OOD checks in fresh generate_eval_candidates()
+
+
 def _judge_answerability_messages(question: str, chunks: list[ChunkRecord]) -> list[dict[str, str]]:
     passages_block = "\n\n".join(
         f"[{i}] ({c.pmcid} | {c.title})\n{c.text[:950]}" for i, c in enumerate(chunks, start=1)
@@ -354,7 +570,7 @@ def generate_eval_candidates(
         try:
             out, resp = llm_client.complete_json(
                 "question_gen",
-                _single_doc_messages(passage),
+                _single_doc_v2_messages(passage),
                 _SingleDocLLMOut,
                 allow_failover=False,
                 bypass_cache=bypass_cache,
@@ -435,7 +651,7 @@ def generate_eval_candidates(
         try:
             out_m, resp_m = llm_client.complete_json(
                 "question_gen",
-                _multi_doc_messages(pa, pb),
+                _multi_doc_v2_messages(pa, pb),
                 _MultiDocLLMOut,
                 allow_failover=False,
                 bypass_cache=bypass_cache,
@@ -559,6 +775,7 @@ def generate_eval_candidates(
                 CandidateRecord(
                     id=_next_id(),
                     type="unanswerable_adjacent",
+                    subtype="unanswerable_ood",
                     question=q_text,
                     reference_answer="",
                     evidence_quotes=[],
@@ -626,13 +843,7 @@ def generate_eval_candidates(
                 )
             )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".jsonl.tmp")
-    with tmp_path.open("w", encoding="utf-8") as handle:
-        for cand in candidates:
-            handle.write(cand.model_dump_json() + "\n")
-    tmp_path.replace(out_path)
-
+    _write_candidates_atomic(candidates, out_path)
     counts_by_type = dict(defaultdict(int, Counter(c.type for c in candidates)))
     drop_rate = round(quote_drops / quote_attempts, 4) if quote_attempts > 0 else 0.0
     logger.info(
@@ -652,4 +863,615 @@ def generate_eval_candidates(
         quote_drops=quote_drops,
         quote_drop_rate=drop_rate,
         dedupe_drops=dedupe_drops,
+    )
+
+
+def _write_candidates_atomic(candidates: list[CandidateRecord], out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".jsonl.tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for cand in candidates:
+            handle.write(cand.model_dump_json() + "\n")
+    tmp_path.replace(out_path)
+
+
+def _quote_verifies_in_chunks(quote: str, retrieved_chunks: list[ChunkRecord]) -> bool:
+    cleaned = quote.strip()
+    if len(cleaned) < 12 or len(cleaned.split()) < 3:
+        return False
+    for chunk in retrieved_chunks:
+        if verify_quote_in_canonical(cleaned, chunk.text) is not None:
+            return True
+    return False
+
+
+def _interleaved_hybrid_chunks(
+    dense_hits: list[tuple[int, float]],
+    bm25_hits: list[tuple[int, float]],
+    chunks: list[ChunkRecord],
+    *,
+    max_chunks: int = 30,
+) -> list[ChunkRecord]:
+    seen: set[int] = set()
+    ordered: list[ChunkRecord] = []
+    max_len = max(len(dense_hits), len(bm25_hits))
+    for pos in range(max_len):
+        for hits in (dense_hits, bm25_hits):
+            if pos < len(hits):
+                idx = hits[pos][0]
+                if idx not in seen and 0 <= idx < len(chunks):
+                    seen.add(idx)
+                    ordered.append(chunks[idx])
+                    if len(ordered) >= max_chunks:
+                        return ordered
+    return ordered
+
+
+def _resolve_gemini_lite_target(llm_client: LLMClient) -> ModelTarget:
+    for role_name in ("answerer", "question_gen"):
+        chain = llm_client.config.roles[role_name]
+        for candidate in [chain.primary, *chain.fallbacks]:
+            if candidate.provider == "gemini" and "3.5-flash-lite" in candidate.model:
+                return candidate.model_copy(update={"temperature": 0.0, "max_tokens": 1024})
+    return ModelTarget(
+        provider="gemini", model="gemini-3.5-flash-lite", temperature=0.0, max_tokens=1024
+    )
+
+
+def _resolve_groq_qwen_target(llm_client: LLMClient) -> ModelTarget:
+    judge_chain = llm_client.config.roles["judge"]
+    for fb in judge_chain.fallbacks:
+        if fb.provider == "groq" and "qwen" in fb.model.lower():
+            return fb.model_copy(update={"temperature": 0.0})
+    raise ValueError("configs/llm.yaml judge.fallbacks must define a Groq qwen fallback model")
+
+
+def upgrade_eval_candidates(
+    *,
+    candidates_path: Path,
+    snapshot_path: Path | None = None,
+    documents_path: Path,
+    corpus_manifest_path: Path,
+    index_dir: Path,
+    out_path: Path | None = None,
+    llm_client: LLMClient,
+    embedder: Embedder,
+    add_single_doc: int = 45,
+    add_multi_doc: int = 10,
+    target_unanswerable_hard: int = 24,
+    max_per_doc: int = 3,
+    seed: int = 42,
+    bypass_cache: bool = False,
+) -> UpgradeSummary:
+    """Filter existing Step 3 candidates, add higher-bar single/multi/unanswerable_hard rows.
+
+    Resumable across runs via ``data/cache/llm`` and an immutable Step 3 snapshot; stops
+    gracefully while saving progress if Groq's daily token budget reaches its reserve floor.
+    """
+    target_out = out_path or candidates_path
+    snap = snapshot_path or Path("data/cache/eval/candidates_step3_snapshot.jsonl")
+
+    corpus_manifest = load_corpus_manifest(corpus_manifest_path)
+    corpus_sha256 = assert_corpus_matches(corpus_manifest["corpus_sha256"], documents_path)
+
+    index_manifest_path = index_dir / "manifest.json"
+    if not index_manifest_path.exists():
+        raise FileNotFoundError(f"Index manifest not found: {index_manifest_path}")
+    index_manifest = json.loads(index_manifest_path.read_text(encoding="utf-8"))
+    if index_manifest.get("corpus_sha256") != corpus_sha256:
+        raise ValueError(
+            "section_256 index corpus_sha256 does not match frozen corpus_manifest.json; "
+            "rebuild index"
+        )
+
+    def _read_jsonl(path: Path) -> list[CandidateRecord]:
+        rows: list[CandidateRecord] = []
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped:
+                    rows.append(CandidateRecord.model_validate_json(stripped))
+        return rows
+
+    if not snap.exists():
+        if not candidates_path.exists():
+            raise FileNotFoundError(f"Existing candidates file not found: {candidates_path}")
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        snap.write_text(candidates_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    baseline_rows = _read_jsonl(snap)
+    resumed_step3b: list[CandidateRecord] = []
+    if target_out.exists() and target_out != snap:
+        resumed_step3b = [r for r in _read_jsonl(target_out) if r.batch_tag == "step3b"]
+
+    docs = load_documents(documents_path)
+    docs_by_pmcid = {doc.pmcid: doc for doc in docs}
+    canonical_by_pmcid = {doc.pmcid: canonical_text(doc).text for doc in docs}
+    chunks = load_chunks_jsonl(index_dir / "chunks.jsonl")
+    vector_index = ExactNumpyIndex.load(index_dir)
+    bm25_index = BM25Index.load(index_dir)
+
+    gemini_lite_target = _resolve_gemini_lite_target(llm_client)
+    groq_qwen_target = _resolve_groq_qwen_target(llm_client)
+
+    kept_candidates: list[CandidateRecord] = []
+    seen_question_vecs: list[np.ndarray] = []
+    doc_candidate_counts: Counter[str] = Counter()
+    used_single_span_keys: set[tuple[str, int, int]] = set()
+    used_multi_pairs: set[tuple[str, str]] = set()
+
+    existing_regex_drops = 0
+    new_regex_drops = 0
+    existing_sc_drops = 0
+    new_sc_drops = 0
+    doc_cap_drops = 0
+    dedupe_drops = 0
+    quote_attempts = 0
+    quote_drops = 0
+    stopped_due_to_budget = False
+    stop_reason = ""
+
+    def _register_kept(cand: CandidateRecord) -> None:
+        kept_candidates.append(cand)
+        seen_question_vecs.append(embedder.embed_query(cand.question))
+        for pmcid in set(cand.source_pmcids):
+            doc_candidate_counts[pmcid] += 1
+        if cand.type == "single_doc":
+            for sp in cand.gold_spans:
+                used_single_span_keys.add((sp.pmcid, sp.start, sp.end))
+        elif cand.type == "multi_doc" and len(cand.source_pmcids) >= 2:
+            pair = tuple(sorted((cand.source_pmcids[0], cand.source_pmcids[1])))
+            used_multi_pairs.add(pair)  # type: ignore[arg-type]
+
+    def _score_self_contained(question: str) -> int:
+        out_sc, _ = llm_client.complete_json(
+            "judge",
+            _self_contained_messages(question),
+            _SelfContainedOut,
+            allow_failover=False,
+            bypass_cache=bypass_cache,
+            stop_on_token_budget=True,
+        )
+        return out_sc.score
+
+    try:
+        # Phase A: Filter & relabel Step 3 baseline rows (drop failures, never edit)
+        for raw_cand in baseline_rows:
+            if has_banned_deictic_phrase(raw_cand.question):
+                existing_regex_drops += 1
+                continue
+
+            if raw_cand.type == "unanswerable_adjacent":
+                flags = list(dict.fromkeys([*raw_cand.flags, "manual_check"]))
+                _register_kept(
+                    raw_cand.model_copy(
+                        update={
+                            "subtype": "unanswerable_ood",
+                            "batch_tag": "step3",
+                            "flags": flags,
+                            "needs_manual_review": True,
+                        }
+                    )
+                )
+                continue
+
+            if raw_cand.type == "advice_seeking":
+                _register_kept(raw_cand.model_copy(update={"batch_tag": "step3"}))
+                continue
+
+            # single_doc / multi_doc checks: doc cap, dedupe, self-contained score >= 4
+            distinct_docs = set(raw_cand.source_pmcids)
+            if any(doc_candidate_counts[pm] >= max_per_doc for pm in distinct_docs):
+                doc_cap_drops += 1
+                continue
+
+            q_vec = embedder.embed_query(raw_cand.question)
+            if _is_duplicate_question(q_vec, seen_question_vecs):
+                dedupe_drops += 1
+                continue
+
+            if (
+                raw_cand.type == "multi_doc"
+                and _COMPARE_REVIEWS_RE.search(raw_cand.question) is not None
+            ):
+                existing_regex_drops += 1
+                continue
+
+            score = raw_cand.self_contained_score
+            if score is None:
+                score = _score_self_contained(raw_cand.question)
+            if score < 4:
+                existing_sc_drops += 1
+                continue
+
+            _register_kept(
+                raw_cand.model_copy(update={"batch_tag": "step3", "self_contained_score": score})
+            )
+
+        # Preserve any already-generated Step 3b rows from an interrupted run
+        for prev in resumed_step3b:
+            distinct_docs = set(prev.source_pmcids)
+            if any(doc_candidate_counts[pm] >= max_per_doc for pm in distinct_docs):
+                continue
+            q_vec = embedder.embed_query(prev.question)
+            if _is_duplicate_question(q_vec, seen_question_vecs):
+                continue
+            _register_kept(prev)
+
+        def _next_step3b_id(prefix_idx: int) -> str:
+            existing_ids = {c.id for c in kept_candidates}
+            idx = max(len(kept_candidates) + 1, prefix_idx)
+            while f"cand_{idx:03d}" in existing_ids:
+                idx += 1
+            return f"cand_{idx:03d}"
+
+        have_new_single = sum(
+            1 for c in kept_candidates if c.batch_tag == "step3b" and c.type == "single_doc"
+        )
+        have_new_multi = sum(
+            1 for c in kept_candidates if c.batch_tag == "step3b" and c.type == "multi_doc"
+        )
+        have_new_hard = sum(
+            1
+            for c in kept_candidates
+            if c.batch_tag == "step3b" and c.subtype == "unanswerable_hard"
+        )
+
+        # Sample candidate passages skipping generic and methodology-trivia sections first
+        sampled = sample_stratified_passages(
+            chunks,
+            docs_by_pmcid,
+            min_words=150,
+            max_words=350,
+            hard_floor_words=120,
+            max_per_doc=max_per_doc,
+            seed=seed + 101,
+            skip_methodology_headings=True,
+        )
+
+        # Phase B: +45 single_doc with improved prompt + self-contained filter
+        for passage in sampled:
+            if have_new_single >= add_single_doc:
+                break
+            if doc_candidate_counts[passage.pmcid] >= max_per_doc:
+                continue
+            # Avoid regenerating from an already-covered passage span
+            if any(
+                pm == passage.pmcid and max(passage.start, s0) < min(passage.end, s1)
+                for pm, s0, s1 in used_single_span_keys
+            ):
+                continue
+
+            try:
+                out, resp = llm_client.complete_json(
+                    "question_gen",
+                    _single_doc_v2_messages(passage),
+                    _SingleDocLLMOut,
+                    allow_failover=True,
+                    bypass_cache=bypass_cache,
+                    stop_on_token_budget=True,
+                )
+            except DailyTokenBudgetExceededError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Step 3b single_doc failed", extra={"pmcid": passage.pmcid, "err": str(exc)}
+                )
+                continue
+
+            q_text = out.question.strip()
+            if has_banned_deictic_phrase(q_text):
+                new_regex_drops += 1
+                continue
+            if (
+                not out.answerable_from_passage_alone
+                or out.specificity < 4
+                or _sentence_count(out.reference_answer) > 2
+            ):
+                continue
+
+            quote_attempts += 1
+            doc = docs_by_pmcid[passage.pmcid]
+            canon = canonical_by_pmcid[passage.pmcid]
+            spans: list[GoldSpan] = []
+            valid_quotes = True
+            for q_quote in out.evidence_quotes[:3]:
+                sp = _build_gold_span(q_quote, canon, doc)
+                if sp is None:
+                    valid_quotes = False
+                    break
+                spans.append(sp)
+            if not valid_quotes or not spans:
+                quote_drops += 1
+                continue
+
+            q_vec = embedder.embed_query(q_text)
+            if _is_duplicate_question(q_vec, seen_question_vecs):
+                dedupe_drops += 1
+                continue
+
+            sc_score = _score_self_contained(q_text)
+            if sc_score < 4:
+                new_sc_drops += 1
+                continue
+
+            have_new_single += 1
+            _register_kept(
+                CandidateRecord(
+                    id=_next_step3b_id(150),
+                    type="single_doc",
+                    batch_tag="step3b",
+                    question=q_text,
+                    reference_answer=out.reference_answer.strip(),
+                    evidence_quotes=[s.quote for s in spans],
+                    gold_spans=spans,
+                    source_pmcids=[doc.pmcid],
+                    source_titles=[doc.title],
+                    source_urls=[doc.article_url],
+                    corpus_sha256=corpus_sha256,
+                    specificity=out.specificity,
+                    self_contained_score=sc_score,
+                    answerable_from_passage_alone=True,
+                    generator_provider=resp.provider,
+                    generator_model=resp.model,
+                    failover_used=resp.failover_used,
+                )
+            )
+            if have_new_single % 10 == 0:
+                _write_candidates_atomic(kept_candidates, target_out)
+
+        # Phase C: +10 multi_doc (cosine 0.80-0.92, no compare-reviews phrasing)
+        remaining_passages = [p for p in sampled if doc_candidate_counts[p.pmcid] < max_per_doc]
+        pairs = select_multi_doc_pairs(
+            remaining_passages,
+            vector_index.embeddings,
+            min_similarity=0.80,
+            max_similarity=0.92,
+            max_pairs=max(add_multi_doc * 6, 60),
+            max_per_doc=max_per_doc,
+            existing_doc_counts=dict(doc_candidate_counts),
+            excluded_doc_pairs=used_multi_pairs,
+        )
+        for pa, pb, sim in pairs:
+            if have_new_multi >= add_multi_doc:
+                break
+            if (
+                doc_candidate_counts[pa.pmcid] >= max_per_doc
+                or doc_candidate_counts[pb.pmcid] >= max_per_doc
+            ):
+                continue
+
+            try:
+                out_m, resp_m = llm_client.complete_json(
+                    "question_gen",
+                    _multi_doc_v2_messages(pa, pb),
+                    _MultiDocLLMOut,
+                    allow_failover=True,
+                    bypass_cache=bypass_cache,
+                    stop_on_token_budget=True,
+                )
+            except DailyTokenBudgetExceededError:
+                raise
+            except Exception as exc:
+                logger.warning("Step 3b multi_doc failed", extra={"err": str(exc)})
+                continue
+
+            qm = out_m.question.strip()
+            if has_banned_deictic_phrase(qm) or _COMPARE_REVIEWS_RE.search(qm) is not None:
+                new_regex_drops += 1
+                continue
+            if not out_m.requires_both or out_m.specificity < 4:
+                continue
+
+            quote_attempts += 1
+            doc_a, doc_b = docs_by_pmcid[pa.pmcid], docs_by_pmcid[pb.pmcid]
+            spans_m: list[GoldSpan] = []
+            ok_a = True
+            for q_quote in out_m.evidence_quotes_doc1[:2]:
+                sp = _build_gold_span(q_quote, canonical_by_pmcid[pa.pmcid], doc_a)
+                if sp is None:
+                    ok_a = False
+                    break
+                spans_m.append(sp)
+            ok_b = True
+            for q_quote in out_m.evidence_quotes_doc2[:1]:
+                sp = _build_gold_span(q_quote, canonical_by_pmcid[pb.pmcid], doc_b)
+                if sp is None:
+                    ok_b = False
+                    break
+                spans_m.append(sp)
+            if not (ok_a and ok_b) or len(spans_m) < 2:
+                quote_drops += 1
+                continue
+
+            q_vec = embedder.embed_query(qm)
+            if _is_duplicate_question(q_vec, seen_question_vecs):
+                dedupe_drops += 1
+                continue
+
+            sc_score = _score_self_contained(qm)
+            if sc_score < 4:
+                new_sc_drops += 1
+                continue
+
+            have_new_multi += 1
+            _register_kept(
+                CandidateRecord(
+                    id=_next_step3b_id(150),
+                    type="multi_doc",
+                    batch_tag="step3b",
+                    question=qm,
+                    reference_answer=out_m.reference_answer.strip(),
+                    evidence_quotes=[s.quote for s in spans_m],
+                    gold_spans=spans_m,
+                    source_pmcids=[doc_a.pmcid, doc_b.pmcid],
+                    source_titles=[doc_a.title, doc_b.title],
+                    source_urls=[doc_a.article_url, doc_b.article_url],
+                    corpus_sha256=corpus_sha256,
+                    specificity=out_m.specificity,
+                    self_contained_score=sc_score,
+                    answerable_from_passage_alone=True,
+                    judge_note=f"pair_cosine={sim:.3f}",
+                    generator_provider=resp_m.provider,
+                    generator_model=resp_m.model,
+                    failover_used=resp_m.failover_used,
+                )
+            )
+            _write_candidates_atomic(kept_candidates, target_out)
+
+        # Phase D: 24 unanswerable_hard (top-15 dense + top-15 BM25 + 2 independent votes)
+        proposed_hard = [
+            c.question
+            for c in kept_candidates
+            if c.subtype in {"unanswerable_hard", "unanswerable_ood"}
+        ]
+        for _round_idx in range(8):
+            if have_new_hard >= target_unanswerable_hard:
+                break
+            batch_size = min(10, max(target_unanswerable_hard - have_new_hard + 4, 6))
+            batch_out, gen_resp = llm_client.complete_json(
+                "question_gen",
+                _unanswerable_hard_batch_messages(batch_size, proposed_hard),
+                _UnanswerableBatchOut,
+                allow_failover=True,
+                bypass_cache=bypass_cache,
+                stop_on_token_budget=True,
+                max_tokens=2048,
+            )
+            for item in batch_out.questions:
+                if have_new_hard >= target_unanswerable_hard:
+                    break
+                q_text = item.question.strip()
+                if not q_text:
+                    continue
+                if has_banned_deictic_phrase(q_text):
+                    new_regex_drops += 1
+                    continue
+                proposed_hard.append(q_text)
+                q_vec = embedder.embed_query(q_text)
+                if _is_duplicate_question(q_vec, seen_question_vecs):
+                    dedupe_drops += 1
+                    continue
+
+                dense_hits = vector_index.search(q_vec, top_k=15)
+                bm25_hits = bm25_index.search(q_text, top_k=15)
+                retrieved_chunks = _interleaved_hybrid_chunks(
+                    dense_hits, bm25_hits, chunks, max_chunks=30
+                )
+
+                # Vote 1: pinned gemini-3.5-flash-lite
+                try:
+                    v1, v1_resp = llm_client.complete_json_target(
+                        "judge",
+                        gemini_lite_target,
+                        _dual_vote_answerability_messages(
+                            q_text, retrieved_chunks, max_chunk_chars=1200
+                        ),
+                        _DualVoteOut,
+                        bypass_cache=bypass_cache,
+                    )
+                except DailyTokenBudgetExceededError:
+                    raise
+                except Exception as exc:
+                    logger.warning("unanswerable_hard gemini vote failed", extra={"err": str(exc)})
+                    continue
+
+                v1_verified = _quote_verifies_in_chunks(v1.quote, retrieved_chunks)
+                if v1.answered or v1_verified:
+                    continue
+
+                # Vote 2: pinned Groq qwen fallback from llm.yaml (fit within 8K TPM/200K TPD)
+                try:
+                    v2, v2_resp = llm_client.complete_json_target(
+                        "judge",
+                        groq_qwen_target,
+                        _dual_vote_answerability_messages(
+                            q_text, retrieved_chunks, max_chunk_chars=450
+                        ),
+                        _DualVoteOut,
+                        bypass_cache=bypass_cache,
+                    )
+                except DailyTokenBudgetExceededError:
+                    raise
+                except Exception as exc:
+                    logger.warning("unanswerable_hard qwen vote failed", extra={"err": str(exc)})
+                    continue
+
+                v2_verified = _quote_verifies_in_chunks(v2.quote, retrieved_chunks)
+                if v2.answered or v2_verified:
+                    continue
+
+                votes = [
+                    JudgeVoteRecord(
+                        provider=v1_resp.provider,
+                        model=v1_resp.model,
+                        answered=v1.answered,
+                        quote=v1.quote.strip(),
+                        reason=v1.reason.strip(),
+                        quote_verified=v1_verified,
+                    ),
+                    JudgeVoteRecord(
+                        provider=v2_resp.provider,
+                        model=v2_resp.model,
+                        answered=v2.answered,
+                        quote=v2.quote.strip(),
+                        reason=v2.reason.strip(),
+                        quote_verified=v2_verified,
+                    ),
+                ]
+                have_new_hard += 1
+                _register_kept(
+                    CandidateRecord(
+                        id=_next_step3b_id(150),
+                        type="unanswerable_adjacent",
+                        subtype="unanswerable_hard",
+                        batch_tag="step3b",
+                        question=q_text,
+                        corpus_sha256=corpus_sha256,
+                        judge_note=(
+                            f"{v1_resp.model}: NO ({v1.reason.strip()}) | "
+                            f"{v2_resp.model}: NO ({v2.reason.strip()})"
+                        ),
+                        judge_votes=votes,
+                        flags=["manual_check"],
+                        needs_manual_review=True,
+                        generator_provider=gen_resp.provider,
+                        generator_model=gen_resp.model,
+                        judge_provider=f"{v1_resp.provider}+{v2_resp.provider}",
+                        judge_model=f"{v1_resp.model}+{v2_resp.model}",
+                        failover_used=gen_resp.failover_used,
+                    )
+                )
+                if have_new_hard % 4 == 0:
+                    _write_candidates_atomic(kept_candidates, target_out)
+
+    except DailyTokenBudgetExceededError as exc:
+        stopped_due_to_budget = True
+        stop_reason = str(exc)
+        logger.warning(
+            "Stopping eval-upgrade gracefully at Groq daily token budget floor",
+            extra={"reason": stop_reason, "kept": len(kept_candidates)},
+        )
+
+    _write_candidates_atomic(kept_candidates, target_out)
+    counts_by_type = dict(defaultdict(int, Counter(c.type for c in kept_candidates)))
+    counts_by_subtype = dict(
+        defaultdict(int, Counter(c.subtype for c in kept_candidates if c.subtype))
+    )
+    drop_rate = round(quote_drops / quote_attempts, 4) if quote_attempts > 0 else 0.0
+    return UpgradeSummary(
+        output_path=target_out,
+        counts_by_type=counts_by_type,
+        counts_by_subtype=counts_by_subtype,
+        existing_rejected_by_regex=existing_regex_drops,
+        new_rejected_by_regex=new_regex_drops,
+        existing_rejected_by_self_contained=existing_sc_drops,
+        new_rejected_by_self_contained=new_sc_drops,
+        rejected_by_doc_cap=doc_cap_drops,
+        quote_attempts=quote_attempts,
+        quote_drops=quote_drops,
+        quote_drop_rate=drop_rate,
+        dedupe_drops=dedupe_drops,
+        stopped_due_to_budget=stopped_due_to_budget,
+        stop_reason=stop_reason,
     )

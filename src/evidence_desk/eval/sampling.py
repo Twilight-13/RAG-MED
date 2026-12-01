@@ -23,6 +23,18 @@ _GENERIC_HEADINGS = frozenset(
         "body",
     }
 )
+_METHODOLOGY_HEADING_KEYWORDS = (
+    "search strategy",
+    "literature search",
+    "eligibility criteria",
+    "inclusion and exclusion",
+    "study selection",
+    "risk of bias",
+    "quality assessment",
+    "data extraction",
+    "search terms",
+    "prisma",
+)
 _QUOTE_TRANSLATION = str.maketrans(
     {
         "\u2018": "'",
@@ -136,6 +148,12 @@ def verify_quote_in_canonical(quote: str, canonical: str) -> tuple[int, int] | N
     return raw_start, raw_end
 
 
+def is_methodology_trivia_heading(heading_path: str) -> bool:
+    """Return True if a heading explicitly targets review search/selection/bias-tool trivia."""
+    lowered = heading_path.lower()
+    return any(keyword in lowered for keyword in _METHODOLOGY_HEADING_KEYWORDS)
+
+
 def sample_stratified_passages(
     chunks: Sequence[ChunkRecord],
     docs_by_pmcid: dict[str, DocumentRecord],
@@ -145,6 +163,7 @@ def sample_stratified_passages(
     hard_floor_words: int = 120,
     max_per_doc: int = 3,
     seed: int = 42,
+    skip_methodology_headings: bool = False,
 ) -> list[SampledPassage]:
     """Filter eligible passages and stratify across (year, journal) and documents."""
     rng = random.Random(seed)
@@ -153,6 +172,8 @@ def sample_stratified_passages(
 
     for idx, chunk in enumerate(chunks):
         if is_generic_background_heading(chunk.heading_path):
+            continue
+        if skip_methodology_headings and is_methodology_trivia_heading(chunk.heading_path):
             continue
         body = extract_body_without_heading(chunk.text, chunk.heading_path)
         wc = len(body.split())
@@ -233,6 +254,7 @@ def select_multi_doc_pairs(
     max_pairs: int = 40,
     max_per_doc: int = 3,
     existing_doc_counts: dict[str, int] | None = None,
+    excluded_doc_pairs: set[tuple[str, str]] | None = None,
 ) -> list[tuple[SampledPassage, SampledPassage, float]]:
     """Select pairs of passages from different documents with high dense similarity."""
     if len(passages) < 2:
@@ -255,7 +277,7 @@ def select_multi_doc_pairs(
 
     candidate_pairs.sort(key=lambda item: -item[0])
     doc_counts: dict[str, int] = defaultdict(int, existing_doc_counts or {})
-    used_doc_pairs: set[tuple[str, str]] = set()
+    used_doc_pairs: set[tuple[str, str]] = set(excluded_doc_pairs or set())
     selected: list[tuple[SampledPassage, SampledPassage, float]] = []
 
     for sim, i, j in candidate_pairs:

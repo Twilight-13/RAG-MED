@@ -12,12 +12,17 @@ class QuotaExhaustedError(RuntimeError):
     """Raised when a provider's configured daily request cap or quota is exhausted."""
 
 
+class DailyTokenBudgetExceededError(QuotaExhaustedError):
+    """Raised when remaining daily token budget drops below the reserve threshold."""
+
+
 @dataclass
 class _ProviderBudgetState:
     rpm_window: deque[float] = field(default_factory=deque)
     tpm_window: deque[tuple[float, int]] = field(default_factory=deque)
     day_key: str = ""
     daily_requests: int = 0
+    daily_tokens: int = 0
 
 
 class ProviderRateLimiter:
@@ -44,6 +49,7 @@ class ProviderRateLimiter:
         elif state.day_key != today:
             state.day_key = today
             state.daily_requests = 0
+            state.daily_tokens = 0
             state.rpm_window.clear()
             state.tpm_window.clear()
         return state
@@ -54,6 +60,18 @@ class ProviderRateLimiter:
             state = self._get_state(provider)
             state.daily_requests = max(state.daily_requests, count)
 
+    def seed_daily_tokens(self, provider: str, tokens: int) -> None:
+        """Seed today's token total from persisted logs so restarts honor daily budgets."""
+        with self._lock:
+            state = self._get_state(provider)
+            state.daily_tokens = max(state.daily_tokens, max(0, tokens))
+
+    def get_daily_usage(self, provider: str) -> tuple[int, int]:
+        """Return ``(daily_requests, daily_tokens)`` for ``provider`` on the current day."""
+        with self._lock:
+            state = self._get_state(provider)
+            return state.daily_requests, state.daily_tokens
+
     def acquire(
         self,
         provider: str,
@@ -61,9 +79,11 @@ class ProviderRateLimiter:
         rpm: int,
         rpd: int,
         tpm: int,
+        tpd: int | None = None,
+        tpd_stop_reserve_fraction: float = 0.0,
         estimated_tokens: int = 0,
     ) -> None:
-        """Wait for RPM/TPM headroom and consume one request slot under RPD."""
+        """Wait for RPM/TPM headroom and consume one request slot under RPD/TPD."""
         est_tok = max(0, estimated_tokens)
         while True:
             sleep_for = 0.0
@@ -73,6 +93,14 @@ class ProviderRateLimiter:
                     raise QuotaExhaustedError(
                         f"Provider '{provider}' reached configured daily request cap ({rpd} RPD)"
                     )
+                if tpd is not None and tpd > 0:
+                    remaining = tpd - state.daily_tokens
+                    if remaining <= (tpd * tpd_stop_reserve_fraction):
+                        raise DailyTokenBudgetExceededError(
+                            f"Provider '{provider}' daily token budget low: "
+                            f"{state.daily_tokens}/{tpd} tokens used "
+                            f"(<= {tpd_stop_reserve_fraction:.0%} remaining)"
+                        )
 
                 now = self._clock()
                 cutoff = now - 60.0
@@ -107,12 +135,14 @@ class ProviderRateLimiter:
     def record_actual_tokens(
         self, provider: str, actual_tokens: int, estimated_tokens: int
     ) -> None:
-        """Reconcile the reserved TPM entry with actual usage from the provider response."""
+        """Reconcile the reserved TPM entry and accumulate daily_tokens from response usage."""
         est = max(0, estimated_tokens)
         if actual_tokens <= 0 and est <= 0:
             return
         with self._lock:
             state = self._get_state(provider)
+            if actual_tokens > 0:
+                state.daily_tokens += actual_tokens
             if actual_tokens > 0 and est > 0:
                 for idx in range(len(state.tpm_window) - 1, -1, -1):
                     ts, tok = state.tpm_window[idx]

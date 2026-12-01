@@ -11,10 +11,10 @@ from typing import Any
 
 from evidence_desk.eval.models import (
     PROTOCOL_MINIMUMS,
+    UNANSWERABLE_SUBTYPE_MINIMUMS,
     CandidateRecord,
     EvalExample,
     GoldSpan,
-    QuestionType,
 )
 from evidence_desk.eval.sampling import verify_quote_in_canonical
 from evidence_desk.ingestion.corpus_manifest import assert_corpus_matches, load_corpus_manifest
@@ -26,6 +26,7 @@ from evidence_desk.retrieval.chunking import format_author_citation
 REVIEW_CSV_COLUMNS = [
     "id",
     "type",
+    "subtype",
     "question",
     "reference_answer",
     "evidence_quote_1",
@@ -33,6 +34,8 @@ REVIEW_CSV_COLUMNS = [
     "evidence_quote_3",
     "source_title(s)",
     "source_url(s)",
+    "self_contained_score",
+    "flags",
     "judge_note",
     "status",
     "edited_question",
@@ -55,8 +58,11 @@ def load_candidates(candidates_path: Path) -> list[CandidateRecord]:
 
 
 def export_review_csv(candidates_path: Path, out_csv_path: Path) -> Path:
-    """Export eval/candidates.jsonl into a UTF-8-SIG Excel-friendly review CSV."""
-    candidates = load_candidates(candidates_path)
+    """Export eval/candidates.jsonl into a sorted UTF-8-SIG Excel-friendly review CSV."""
+    candidates = sorted(
+        load_candidates(candidates_path),
+        key=lambda c: (c.type, c.subtype, c.id),
+    )
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_csv_path.with_suffix(".csv.tmp")
     with tmp_path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -68,6 +74,7 @@ def export_review_csv(candidates_path: Path, out_csv_path: Path) -> Path:
                 {
                     "id": cand.id,
                     "type": cand.type,
+                    "subtype": cand.subtype,
                     "question": cand.question,
                     "reference_answer": cand.reference_answer,
                     "evidence_quote_1": quotes[0],
@@ -75,6 +82,10 @@ def export_review_csv(candidates_path: Path, out_csv_path: Path) -> Path:
                     "evidence_quote_3": quotes[2],
                     "source_title(s)": " | ".join(cand.source_titles),
                     "source_url(s)": " | ".join(cand.source_urls),
+                    "self_contained_score": (
+                        "" if cand.self_contained_score is None else str(cand.self_contained_score)
+                    ),
+                    "flags": "; ".join(cand.flags),
                     "judge_note": cand.judge_note,
                     "status": "",
                     "edited_question": "",
@@ -137,62 +148,66 @@ def _resolve_gold_spans_for_row(
     return spans
 
 
+def _stratum_key(example: EvalExample) -> str:
+    if example.type == "unanswerable_adjacent" and example.subtype:
+        return example.subtype
+    return example.type
+
+
 def _stratified_split(
     items: list[EvalExample],
     *,
     dev_target: int,
-    test_target: int,
     seed: int,
 ) -> tuple[list[EvalExample], list[EvalExample]]:
+    """Stratify ``dev_target`` rows into dev and put all remaining rows into test."""
     rng = random.Random(seed)
-    by_type: dict[QuestionType, list[EvalExample]] = defaultdict(list)
+    by_stratum: dict[str, list[EvalExample]] = defaultdict(list)
     for ex in items:
-        by_type[ex.type].append(ex)
+        by_stratum[_stratum_key(ex)].append(ex)
 
     total = len(items)
-    desired_dev = (
-        min(dev_target, total - test_target)
-        if total >= (dev_target + test_target)
-        else round(total * (dev_target / (dev_target + test_target)))
-    )
-    if total == dev_target + test_target:
-        desired_dev = dev_target
+    min_test_needed = sum(1 for group in by_stratum.values() if len(group) >= 2)
+    desired_dev = min(dev_target, max(1, total - min_test_needed))
+    if total <= len(by_stratum):
+        desired_dev = total
 
-    # Proportional largest-remainder allocation per question type, ensuring >= 1 in both splits
-    raw_alloc = {qtype: len(group) * (desired_dev / total) for qtype, group in by_type.items()}
-    dev_counts: dict[QuestionType, int] = {}
-    for qtype, group in by_type.items():
-        base = int(raw_alloc[qtype])
+    # Proportional largest-remainder allocation per stratum, keeping >= 1 in dev and test
+    raw_alloc = {st: len(group) * (desired_dev / total) for st, group in by_stratum.items()}
+    dev_counts: dict[str, int] = {}
+    for st, group in by_stratum.items():
+        base = int(raw_alloc[st])
         if len(group) >= 2:
             base = max(1, min(len(group) - 1, base))
-        dev_counts[qtype] = base
+        dev_counts[st] = base
 
-    # Adjust to hit exact desired_dev (preferring >=1 in each split first, then relaxing)
     diff = desired_dev - sum(dev_counts.values())
     if diff != 0:
         order = sorted(
-            by_type.keys(),
-            key=lambda qt: raw_alloc[qt] - dev_counts[qt],
+            by_stratum.keys(),
+            key=lambda st: raw_alloc[st] - dev_counts[st],
             reverse=(diff > 0),
         )
         step = 1 if diff > 0 else -1
         for min_keep_both in (True, False):
-            for qt in order:
+            for st in order:
                 if diff == 0:
                     break
-                new_val = dev_counts[qt] + step
-                lo = 1 if (min_keep_both and len(by_type[qt]) >= 2) else 0
-                hi = len(by_type[qt]) - (1 if (min_keep_both and len(by_type[qt]) >= 2) else 0)
+                new_val = dev_counts[st] + step
+                lo = 1 if (min_keep_both and len(by_stratum[st]) >= 2) else 0
+                hi = len(by_stratum[st]) - (
+                    1 if (min_keep_both and len(by_stratum[st]) >= 2) else 0
+                )
                 if lo <= new_val <= hi:
-                    dev_counts[qt] = new_val
+                    dev_counts[st] = new_val
                     diff -= step
 
     dev_items: list[EvalExample] = []
     test_items: list[EvalExample] = []
-    for qtype in sorted(by_type.keys()):
-        group = list(by_type[qtype])
+    for st in sorted(by_stratum.keys()):
+        group = list(by_stratum[st])
         rng.shuffle(group)
-        n_dev = dev_counts[qtype]
+        n_dev = dev_counts[st]
         for ex in group[:n_dev]:
             dev_items.append(ex.model_copy(update={"split": "dev"}))
         for ex in group[n_dev:]:
@@ -210,9 +225,8 @@ def finalize_eval_set(
     out_dir: Path = Path("eval"),
     seed: int = 42,
     dev_size: int = 30,
-    test_size: int = 50,
 ) -> dict[str, Any]:
-    """Read reviewed CSV, re-verify quotes, split dev/test, and write eval_manifest.json."""
+    """Read reviewed CSV, merge pooled extra spans, split dev/test, and write manifest."""
     if not review_csv_path.exists():
         raise FileNotFoundError(f"Review CSV not found: {review_csv_path}")
 
@@ -261,6 +275,7 @@ def finalize_eval_set(
                 if (row.get(col) or "").strip()
             ]
             gold_spans: list[GoldSpan] = []
+            extra_gold_spans = [sp.model_copy() for sp in cand.extra_gold_spans]
             if cand.type in {"single_doc", "multi_doc"}:
                 if not quotes:
                     raise ValueError(
@@ -272,14 +287,21 @@ def finalize_eval_set(
                     cand, quotes, docs_by_pmcid, canonical_by_pmcid
                 )
 
+            relevant_pmcids = {sp.pmcid for sp in [*gold_spans, *extra_gold_spans]}
+            subtype = (row.get("subtype") or cand.subtype or "").strip()
             kept_examples.append(
                 EvalExample(
                     id=cand.id,
                     split="dev",
                     type=cand.type,
+                    subtype=subtype,
                     question=question,
                     reference_answer=ref_answer,
                     gold_spans=gold_spans,
+                    extra_gold_spans=extra_gold_spans,
+                    n_relevant_docs=len(relevant_pmcids),
+                    self_contained_score=cand.self_contained_score,
+                    flags=list(cand.flags),
                     corpus_sha256=corpus_sha256,
                     judge_note=(row.get("judge_note") or "").strip(),
                     reviewer_notes=(row.get("reviewer_notes") or "").strip(),
@@ -292,18 +314,21 @@ def finalize_eval_set(
             )
 
     counts_by_type = Counter(ex.type for ex in kept_examples)
+    counts_by_subtype = Counter(ex.subtype for ex in kept_examples if ex.subtype)
     below_min = [
         f"{qtype}: {counts_by_type.get(qtype, 0)} < {min_cnt}"
         for qtype, min_cnt in PROTOCOL_MINIMUMS.items()
         if counts_by_type.get(qtype, 0) < min_cnt
     ]
+    for sub, min_sub in UNANSWERABLE_SUBTYPE_MINIMUMS.items():
+        if counts_by_subtype.get(sub, 0) < min_sub:
+            below_min.append(f"{sub}: {counts_by_subtype.get(sub, 0)} < {min_sub}")
     if below_min:
         raise ValueError("Reviewed eval set is below protocol minimums: " + ", ".join(below_min))
 
     dev_items, test_items = _stratified_split(
         kept_examples,
         dev_target=dev_size,
-        test_target=test_size,
         seed=seed,
     )
 
@@ -325,9 +350,19 @@ def finalize_eval_set(
         "total_count": len(dev_items) + len(test_items),
         "counts_by_split": {"dev": len(dev_items), "test": len(test_items)},
         "counts_by_type": dict(sorted(counts_by_type.items())),
+        "counts_by_subtype": dict(sorted(counts_by_subtype.items())),
         "counts_by_split_and_type": {
             "dev": dict(sorted(Counter(ex.type for ex in dev_items).items())),
             "test": dict(sorted(Counter(ex.type for ex in test_items).items())),
+        },
+        "counts_by_split_and_subtype": {
+            "dev": dict(sorted(Counter(ex.subtype for ex in dev_items if ex.subtype).items())),
+            "test": dict(sorted(Counter(ex.subtype for ex in test_items if ex.subtype).items())),
+        },
+        "pooling_stats": {
+            "items_with_extra_gold_spans": sum(1 for ex in kept_examples if ex.extra_gold_spans),
+            "total_extra_gold_spans": sum(len(ex.extra_gold_spans) for ex in kept_examples),
+            "flagged_non_unique": sum(1 for ex in kept_examples if "non_unique" in ex.flags),
         },
         "file_sha256": {
             "dev.jsonl": _file_sha256(dev_path),

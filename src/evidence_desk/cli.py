@@ -6,7 +6,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
-from evidence_desk.eval import export_review_csv, finalize_eval_set, generate_eval_candidates
+from evidence_desk.eval import (
+    export_review_csv,
+    finalize_eval_set,
+    generate_eval_candidates,
+    pool_eval_evidence,
+    upgrade_eval_candidates,
+)
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
 from evidence_desk.llm import LLMClient, load_llm_config
 from evidence_desk.retrieval import (
@@ -136,6 +142,33 @@ def build_parser() -> argparse.ArgumentParser:
     ev_gen.add_argument("--seed", type=int, default=42)
     ev_gen.add_argument("--bypass-cache", action="store_true")
 
+    ev_upg = subparsers.add_parser(
+        "eval-upgrade",
+        help="Filter existing candidates, add higher-bar single/multi/hard rows.",
+    )
+    ev_upg.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_upg.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+    ev_upg.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
+    ev_upg.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_upg.add_argument("--out", type=Path, default=None)
+    ev_upg.add_argument("--add-single", type=int, default=45)
+    ev_upg.add_argument("--add-multi", type=int, default=10)
+    ev_upg.add_argument("--add-hard", type=int, default=24)
+    ev_upg.add_argument("--seed", type=int, default=42)
+    ev_upg.add_argument("--bypass-cache", action="store_true")
+
+    ev_pool = subparsers.add_parser(
+        "eval-pool",
+        help="Pool hybrid+dense evidence after human review on keep/edit items.",
+    )
+    ev_pool.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_pool.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+    ev_pool.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
+    ev_pool.add_argument("--review-csv", type=Path, default=Path("eval/review/review.csv"))
+    ev_pool.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_pool.add_argument("--flags-csv", type=Path, default=Path("eval/review/pool_flags.csv"))
+    ev_pool.add_argument("--bypass-cache", action="store_true")
+
     ev_rev = subparsers.add_parser(
         "eval-review-sheet",
         help="Export eval/candidates.jsonl to eval/review/review.csv (UTF-8-SIG).",
@@ -152,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev_fin.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
     ev_fin.add_argument("--out-dir", type=Path, default=Path("eval"))
     ev_fin.add_argument("--seed", type=int, default=42)
+    ev_fin.add_argument("--dev-size", type=int, default=30)
     return parser
 
 
@@ -283,6 +317,69 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "eval-upgrade":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        llm_cfg = load_llm_config(args.llm_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        embedder = FastEmbedder(model_name=DEFAULT_EMBED_MODEL)
+        with LLMClient(llm_cfg) as llm_client:
+            up_summary = upgrade_eval_candidates(
+                candidates_path=args.candidates,
+                documents_path=corpus_cfg.documents_path,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                index_dir=args.index,
+                out_path=args.out,
+                llm_client=llm_client,
+                embedder=embedder,
+                add_single_doc=args.add_single,
+                add_multi_doc=args.add_multi,
+                target_unanswerable_hard=args.add_hard,
+                seed=args.seed,
+                bypass_cache=args.bypass_cache,
+            )
+            groq_usage = llm_client.daily_usage("groq")
+        print(
+            f"[run_id={run_id}] Upgraded candidates at {up_summary.output_path} | "
+            f"types={up_summary.counts_by_type} subtypes={up_summary.counts_by_subtype} | "
+            f"rejected_regex=(old={up_summary.existing_rejected_by_regex}, "
+            f"new={up_summary.new_rejected_by_regex}) "
+            f"rejected_sc=(old={up_summary.existing_rejected_by_self_contained}, "
+            f"new={up_summary.new_rejected_by_self_contained}) "
+            f"quote_drops={up_summary.quote_drops}/{up_summary.quote_attempts} "
+            f"({up_summary.quote_drop_rate:.2%}) "
+            f"dedupe_drops={up_summary.dedupe_drops} groq_daily={groq_usage} "
+            f"stopped_due_to_budget={up_summary.stopped_due_to_budget}"
+        )
+        return 0
+
+    if args.command == "eval-pool":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        llm_cfg = load_llm_config(args.llm_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        embedder = FastEmbedder(model_name=DEFAULT_EMBED_MODEL)
+        with LLMClient(llm_cfg) as llm_client:
+            p_summary = pool_eval_evidence(
+                review_csv_path=args.review_csv,
+                candidates_path=args.candidates,
+                documents_path=corpus_cfg.documents_path,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                index_dir=args.index,
+                llm_client=llm_client,
+                embedder=embedder,
+                pool_flags_csv_path=args.flags_csv,
+                bypass_cache=args.bypass_cache,
+            )
+        print(
+            f"[run_id={run_id}] Pooled {p_summary.processed}/{p_summary.reviewed_eligible} "
+            f"items | extra_spans_added={p_summary.total_extra_spans_added} "
+            f"non_unique_flagged={p_summary.flagged_non_unique} "
+            f"flags_csv={p_summary.pool_flags_csv_path} "
+            f"stopped_due_to_budget={p_summary.stopped_due_to_budget}"
+        )
+        return 0
+
     if args.command == "eval-review-sheet":
         log_settings = LogSettings()
         run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
@@ -301,6 +398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             corpus_manifest_path=corpus_cfg.corpus_manifest_path,
             out_dir=args.out_dir,
             seed=args.seed,
+            dev_size=args.dev_size,
         )
         print(
             f"[run_id={run_id}] Finalized eval splits at {args.out_dir} | "

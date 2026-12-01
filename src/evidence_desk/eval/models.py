@@ -7,12 +7,18 @@ from pydantic import BaseModel, Field
 from evidence_desk.ingestion.models import LicenseInfo
 
 QuestionType = Literal["single_doc", "multi_doc", "unanswerable_adjacent", "advice_seeking"]
+UnanswerableSubtype = Literal["", "unanswerable_ood", "unanswerable_hard"]
 
 PROTOCOL_MINIMUMS: dict[QuestionType, int] = {
     "single_doc": 50,
     "multi_doc": 10,
-    "unanswerable_adjacent": 10,
+    "unanswerable_adjacent": 14,
     "advice_seeking": 10,
+}
+
+UNANSWERABLE_SUBTYPE_MINIMUMS: dict[str, int] = {
+    "unanswerable_hard": 10,
+    "unanswerable_ood": 4,
 }
 
 CANDIDATE_TARGETS: dict[QuestionType, int] = {
@@ -37,6 +43,19 @@ class GoldSpan(BaseModel):
     doi: str | None = None
     license: LicenseInfo
     article_url: str
+    source: Literal["original", "pooled"] = "original"
+    pool_label: Literal["", "yes", "partial"] = ""
+
+
+class JudgeVoteRecord(BaseModel):
+    """Independent verifier vote for unanswerable_hard checks."""
+
+    provider: str
+    model: str
+    answered: bool
+    quote: str = ""
+    reason: str = ""
+    quote_verified: bool = False
 
 
 class CandidateRecord(BaseModel):
@@ -44,17 +63,23 @@ class CandidateRecord(BaseModel):
 
     id: str
     type: QuestionType
+    subtype: str = ""
+    batch_tag: str = "step3"
     question: str
     reference_answer: str = ""
     evidence_quotes: list[str] = Field(default_factory=list)
     gold_spans: list[GoldSpan] = Field(default_factory=list)
+    extra_gold_spans: list[GoldSpan] = Field(default_factory=list)
     source_pmcids: list[str] = Field(default_factory=list)
     source_titles: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
     corpus_sha256: str
     specificity: int | None = None
+    self_contained_score: int | None = None
     answerable_from_passage_alone: bool | None = None
     judge_note: str = ""
+    judge_votes: list[JudgeVoteRecord] = Field(default_factory=list)
+    flags: list[str] = Field(default_factory=list)
     needs_manual_review: bool = False
     generator_provider: str
     generator_model: str
@@ -69,9 +94,14 @@ class EvalExample(BaseModel):
     id: str
     split: Literal["dev", "test"]
     type: QuestionType
+    subtype: str = ""
     question: str
     reference_answer: str = ""
     gold_spans: list[GoldSpan] = Field(default_factory=list)
+    extra_gold_spans: list[GoldSpan] = Field(default_factory=list)
+    n_relevant_docs: int = 0
+    self_contained_score: int | None = None
+    flags: list[str] = Field(default_factory=list)
     corpus_sha256: str
     judge_note: str = ""
     reviewer_notes: str = ""
@@ -80,3 +110,16 @@ class EvalExample(BaseModel):
     judge_provider: str | None = None
     judge_model: str | None = None
     failover_used: bool = False
+
+
+def all_gold_spans(example: EvalExample) -> list[GoldSpan]:
+    """Return both original gold_spans and pooled extra_gold_spans for hit evaluation."""
+    return [*example.gold_spans, *example.extra_gold_spans]
+
+
+def is_chunk_span_hit(pmcid: str, chunk_start: int, chunk_end: int, example: EvalExample) -> bool:
+    """Return True if [chunk_start, chunk_end] overlaps any original or pooled gold span."""
+    for span in all_gold_spans(example):
+        if span.pmcid == pmcid and max(chunk_start, span.start) < min(chunk_end, span.end):
+            return True
+    return False

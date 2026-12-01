@@ -57,17 +57,17 @@ Verified on `2026-11-30` from `https://console.groq.com/docs/models` and `https:
 | `qwen/qwen3.8-27b` | Preview | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; evaluation only |
 | `openai/gpt-oss-safeguard-20b` | Preview | 3 | 1,000 | 2,000 | 200,000 | Safety/classification |
 
-- **Conservative configurable defaults in `configs/llm.yaml`:** `rpm: 25` (< 30 RPM), `rpd: 950` (< 1,000 RPD), `tpm: 7500` (< 8,000 TPM, enforced via rolling 60-second token pacing so large judge prompts do not burst over 8K TPM).
+- **Conservative configurable defaults in `configs/llm.yaml`:** `rpm: 25` (< 30 RPM), `rpd: 950` (< 1,000 RPD), `tpm: 7500` (< 8,000 TPM, enforced via rolling 60-second token pacing so large judge prompts do not burst over 8K TPM), `tpd: 200000`, `tpd_stop_reserve_fraction: 0.10` (tracks daily Groq tokens in `ProviderRateLimiter` seeded from `logs/llm_calls.jsonl` and stops gracefully when under 10% (`<= 20,000`) of the daily budget remains). Live `/openai/v1/models` and chat-completions check on `2026-12-01` re-confirmed `qwen/qwen3.8-27b` (`200 OK` JSON).
 
 ---
 
 ## 3. Role Assignment & Failover Policy
 
-| Role | Primary Provider / Model | Fallback (Live Demo Only) | Rationale |
+| Role | Primary Provider / Model | Fallback | Rationale |
 |---|---|---|---|
-| `question_gen` | `gemini` / `gemini-3.5-flash-lite` | `gemini` / `gemini-3.1-flash-lite` | Strongest available free Gemini model with >20 RPD (`15 RPM`, `<1s` latency verified) |
-| `judge` | `groq` / `openai/gpt-oss-120b` | `groq` / `qwen/qwen3.8-27b` | Cross-family judge (OpenAI GPT-OSS on Groq vs. Google Gemini answerer/generator) |
-| `answerer` | `gemini` / `gemini-3.5-flash-lite` | `groq` / `openai/gpt-oss-120b` | Gemini primary with cross-provider Groq fallback for live demo uptime |
+| `question_gen` | `groq` / `openai/gpt-oss-120b` | `gemini` / `gemini-3.5-flash-lite` | Higher-capability 120B generator for clinically sharp eval candidates (`tpd` tracked with 10% reserve guard + cache resume) |
+| `judge` | `groq` / `openai/gpt-oss-120b` | `groq` / `qwen/qwen3.8-27b` | Cross-family judge vs. Gemini `answerer`; dual-vote unanswerable verification pairs pinned `gemini-3.5-flash-lite` + pinned `qwen/qwen3.8-27b`; pooled evidence pins `gemini-3.5-flash-lite` to preserve Groq TPD |
+| `answerer` | `gemini` / `gemini-3.5-flash-lite` | `groq` / `openai/gpt-oss-120b` | Gemini primary (`>20 RPD`, `<1s`) with cross-provider Groq fallback for live demo uptime |
 
 - **Eval & Experiment pinning:** Failover is **disabled** (`allow_failover=False`) for evaluation and experiment runs; every output row records exact `provider` and `model` (and sets a `failover_used` flag if a failover ever occurs).
 - **Live Demo:** Failover is **enabled** (`allow_failover=True`) on HTTP `429`, `5xx`, timeouts, or quota exhaustion.

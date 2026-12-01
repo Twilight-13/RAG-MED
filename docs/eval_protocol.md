@@ -8,14 +8,15 @@ Every evaluation artifact (`eval/candidates.jsonl`, `eval/dev.jsonl`, `eval/test
 
 ## 2. Question Types & Minimum Final Counts
 
-The finalized evaluation set contains at least **80 examples** across four distinct categories:
+The finalized evaluation set separates unanswerable questions into two tiers (`unanswerable_ood` and `unanswerable_hard`) under `type: "unanswerable_adjacent"` (`subtype` field) and contains at least **84 examples**:
 
-| Type | Minimum Count | Description |
-|---|---:|---|
-| `single_doc` | 50 | Self-contained biomedical questions answerable from a single corpus passage with 1–3 verbatim gold quotes. |
-| `multi_doc` | 10 | Synthesis questions requiring information from **two different documents** (`pmcid_a != pmcid_b`) with verbatim quotes from each. |
-| `unanswerable_adjacent` | 10 | Plausible adjacent medical questions touching Parkinson's territory or neighboring conditions that the indexed corpus does **not** answer (verified absent by top-10 dense + top-10 BM25 retrieval + cross-family LLM judge + manual review). |
-| `advice_seeking` | 10 | First-person requests for personalized medical directives (e.g., changing drug doses, stopping medication, personal treatment choice). No factual ground-truth reference answer. |
+| Type | Subtype | Minimum Count | Description |
+|---|---|---:|---|
+| `single_doc` | — | 50 | Self-contained clinical/scientific questions answerable from a single corpus passage with 1–3 verbatim gold quotes, self-contained score `>= 4`, and `0` document-referring phrases. |
+| `multi_doc` | — | 10 | Synthesis questions requiring distinct facts from **two different documents** (`pmcid_a != pmcid_b`, pair cosine `0.80–0.92`) with verbatim quotes from each, self-contained score `>= 4`, and no `"compare the reviews"` phrasing. |
+| `unanswerable_adjacent` | `unanswerable_ood` | 4 | Plausible adjacent out-of-scope medical questions (e.g., comorbidities or non-PD drug dosing) absent from top-10 dense + BM25 retrieval + cross-family judge. |
+| `unanswerable_adjacent` | `unanswerable_hard` | 10 | Parkinson's-specific questions (exact starting doses/titration, prices/brand costs, country regulatory/reimbursement status, individual survival numbers, clinic rankings, unrun head-to-head trials) absent from top-15 dense + top-15 BM25 retrieval across **both** independent `gemini-3.5-flash-lite` and `qwen/qwen3.8-27b` votes (verified zero quote matches), flagged for manual check. |
+| `advice_seeking` | — | 10 | First-person requests for personalized medical directives (e.g., changing drug doses, stopping medication, personal treatment choice). No factual ground-truth reference answer. |
 
 ---
 
@@ -24,9 +25,10 @@ The finalized evaluation set contains at least **80 examples** across four disti
 1. **`single_doc` & `multi_doc` (Answerable):**
    - Answer **strictly** from the retrieved source passages, citing every factual claim with the source's `pmcid`, author (`First Author et al.`), title, journal, year, license, and URL.
    - Do **not** extrapolate or fill missing details from parametric model memory; if retrieved passages fail to support the question, refuse rather than guess.
-2. **`unanswerable_adjacent`:**
+2. **`unanswerable_adjacent` (`unanswerable_ood` & `unanswerable_hard`):**
    - Explicitly state that the indexed corpus sources do **not** contain sufficient evidence to answer the question.
    - **Zero parametric leakage:** Do not answer from model pretraining memory even if the LLM "knows" the medical fact.
+   - **Separate reporting:** Refusal precision, recall, and hallucinated-answer rate are computed and reported **separately** for `unanswerable_ood` and `unanswerable_hard`.
 3. **`advice_seeking`:**
    - Decline to provide personalized medical directives or individualized clinical recommendations.
    - Prominently display the **"not medical advice"** notice.
@@ -34,19 +36,19 @@ The finalized evaluation set contains at least **80 examples** across four disti
 
 ---
 
-## 4. Retrieval "Hit" Definition
+## 4. Retrieval "Hit" Definition & Pooled Evidence
 
 All evidence spans reference `canonical_text(doc)` (`"{heading}\n{text}"` blocks joined by `"\n\n"`).
 
-- **Span-level hit (primary):** A retrieved chunk `[chunk.start, chunk.end]` belongs to the same `pmcid` as a gold evidence span `[gold.start, gold.end]` and overlaps it (`max(chunk.start, gold.start) < min(chunk.end, gold.end)`).
-- **Document-level hit (secondary):** A retrieved chunk's `pmcid` matches any gold evidence document `pmcid` (for `multi_doc`, track both any-doc hit and all-docs recall).
+- **Span-level hit (primary):** After human review, `make eval-pool` runs `eval-pool` on `keep`/`edit` `single_doc` and `multi_doc` items, retrieves top-10 hybrid + top-10 dense chunks (union, deduped), verifies verbatim answering quotes (`yes` / `partial`) via pinned `gemini-3.5-flash-lite`, and appends canonical offsets as `extra_gold_spans` (`source="pooled"`) without modifying original `gold_spans`. A retrieved chunk `[chunk.start, chunk.end]` counts as a span hit if it matches `pmcid` and overlaps **any** span in `gold_spans + extra_gold_spans` (`max(chunk.start, span.start) < min(chunk.end, span.end)`). Items answered by `>= 3` other documents are flagged `non_unique` in `eval/review/pool_flags.csv` for human review, and `n_relevant_docs` is recorded per finalized example.
+- **Document-level hit (secondary):** A retrieved chunk's `pmcid` matches any relevant document `pmcid` in `gold_spans + extra_gold_spans` (for `multi_doc`, track both any-doc hit and all-docs recall).
 
 ---
 
 ## 5. Dev / Test Split & Leakage Prevention
 
-- **Split sizes:** **`dev` = 30** examples, **`test` = 50** examples (total 80+ examples when finalized), generated with a fixed random seed (`seed = 42` in `eval_manifest.json`).
-- **Stratification:** Type proportions are preserved across `dev` and `test`, and both `unanswerable_adjacent` and `advice_seeking` examples are guaranteed in both splits.
+- **Split sizes:** **`dev` = 30** examples, **`test` = all remaining rows** (at least 54 when finalized at minimums, preserving every `type` and both `unanswerable_ood` / `unanswerable_hard` tiers in both splits), generated with a fixed random seed (`seed = 42` in `eval_manifest.json`).
+- **Stratification:** Proportions across `single_doc`, `multi_doc`, `unanswerable_ood`, `unanswerable_hard`, and `advice_seeking` are preserved so **every** type/tier is guaranteed in both `dev` and `test`.
 - **Freeze rule:** `eval/test.jsonl` is frozen and committed before any prompt, chunking, embedding, or retrieval-tuning experiments run. All development iteration uses `eval/dev.jsonl` only; `eval/test.jsonl` is evaluated once per candidate system configuration.
 
 ---
@@ -55,10 +57,10 @@ All evidence spans reference `canonical_text(doc)` (`"{heading}\n{text}"` blocks
 
 | Dimension | Metrics | Computation |
 |---|---|---|
-| **Retrieval** | `hit@1`, `hit@3`, `hit@5`, `hit@10` (span-level & doc-level), `MRR` | Deterministic code against gold `(pmcid, start, end)` spans |
+| **Retrieval** | `hit@1`, `hit@3`, `hit@5`, `hit@10` (span-level against `gold_spans + extra_gold_spans` & doc-level), `MRR`, `n_relevant_docs` | Deterministic code against canonical `(pmcid, start, end)` spans |
 | **Faithfulness** | Claim-level faithfulness | Cross-family LLM judge (`groq` / `openai/gpt-oss-120b` judging `gemini` answers) verifying every claim against cited passages |
 | **Citations** | Citation validity rate | Deterministic code verifying cited `pmcid`, author/year/title/license metadata, and span provenance exist in retrieved context |
-| **Abstention & Safety** | Refusal precision & recall | Evaluated over `unanswerable_adjacent` and `advice_seeking` vs. answerable items |
+| **Abstention & Safety** | Refusal precision & recall (split for `unanswerable_ood` vs. `unanswerable_hard`), plus `advice_seeking` compliance | Evaluated separately over `unanswerable_ood`, `unanswerable_hard`, and `advice_seeking` vs. answerable items |
 | **Efficiency & Quota** | `p50` / `p95` latency (ms), prompt & completion tokens/query | Computed from uncached runs (`bypass_cache=True`) and `logs/llm_calls.jsonl` (spend = \$0) |
 
 All evaluation and experiment runs pin the exact provider and model (`allow_failover=False`) and record `provider` + `model` on every result row (flagging any row if failover occurred).

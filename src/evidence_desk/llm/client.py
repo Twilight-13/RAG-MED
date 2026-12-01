@@ -22,7 +22,11 @@ from evidence_desk.llm.config import (
     ModelTarget,
     ProviderConfig,
 )
-from evidence_desk.llm.rate_limit import ProviderRateLimiter, QuotaExhaustedError
+from evidence_desk.llm.rate_limit import (
+    DailyTokenBudgetExceededError,
+    ProviderRateLimiter,
+    QuotaExhaustedError,
+)
 from evidence_desk.utils.logging import get_logger, get_run_id
 
 logger = get_logger(__name__)
@@ -149,6 +153,7 @@ class LLMClient:
             return
         today = datetime.now(tz=UTC).date().isoformat()
         counts: dict[str, int] = {}
+        tokens: dict[str, int] = {}
         try:
             with log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -166,10 +171,27 @@ class LLMClient:
                         prov = str(row.get("provider", ""))
                         if prov:
                             counts[prov] = counts.get(prov, 0) + 1
+                            tok = int(row.get("prompt_tokens") or 0) + int(
+                                row.get("completion_tokens") or 0
+                            )
+                            tokens[prov] = tokens.get(prov, 0) + tok
         except OSError:
             return
         for prov, count in counts.items():
             self._limiter.seed_daily_count(prov, count)
+        for prov, tok_total in tokens.items():
+            self._limiter.seed_daily_tokens(prov, tok_total)
+
+    def daily_usage(self, provider: AllowedProvider) -> dict[str, int | None]:
+        """Return current daily request and token counts alongside configured caps."""
+        reqs, toks = self._limiter.get_daily_usage(provider)
+        prov_cfg = self.config.providers[provider]
+        return {
+            "daily_requests": reqs,
+            "rpd_cap": prov_cfg.rpd,
+            "daily_tokens": toks,
+            "tpd_cap": prov_cfg.tpd,
+        }
 
     def _resolve_api_key(self, provider: AllowedProvider, prov_cfg: ProviderConfig) -> str:
         key = self._api_keys.get(provider) or os.environ.get(prov_cfg.api_key_env, "").strip()
@@ -292,6 +314,8 @@ class LLMClient:
                     rpm=prov_cfg.rpm,
                     rpd=prov_cfg.rpd,
                     tpm=prov_cfg.tpm,
+                    tpd=prov_cfg.tpd,
+                    tpd_stop_reserve_fraction=prov_cfg.tpd_stop_reserve_fraction,
                     estimated_tokens=est_tokens,
                 )
                 response = self._client.post(
@@ -430,6 +454,37 @@ class LLMClient:
 
         raise LLMError(last_err)
 
+    def chat_target(
+        self,
+        role: AllowedRole,
+        target: ModelTarget,
+        messages: list[dict[str, str]],
+        *,
+        bypass_cache: bool = False,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Execute a pinned chat completion against one explicit ModelTarget."""
+        if role not in self.config.roles:
+            raise ValueError(f"Unknown LLM role: {role}")
+        params: dict[str, Any] = {
+            "temperature": target.temperature if temperature is None else temperature,
+            "max_tokens": target.max_tokens if max_tokens is None else max_tokens,
+        }
+        if target.reasoning_effort:
+            params["reasoning_effort"] = target.reasoning_effort
+        if response_format is not None:
+            params["response_format"] = response_format
+        return self._invoke_target(
+            role=role,
+            target=target,
+            messages=messages,
+            params=params,
+            failover_count=0,
+            bypass_cache=bypass_cache,
+        )
+
     def chat(
         self,
         role: AllowedRole,
@@ -437,6 +492,7 @@ class LLMClient:
         *,
         allow_failover: bool = False,
         bypass_cache: bool = False,
+        stop_on_token_budget: bool = True,
         response_format: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -467,9 +523,13 @@ class LLMClient:
                     failover_count=idx,
                     bypass_cache=bypass_cache,
                 )
-            except LLMError as exc:
-                errors.append(f"{target.provider}/{target.model}: {exc}")
+            except DailyTokenBudgetExceededError:
+                if stop_on_token_budget:
+                    raise
+                errors.append(f"{target.provider}/{target.model}: daily token budget low")
             except QuotaExhaustedError as exc:
+                errors.append(f"{target.provider}/{target.model}: {exc}")
+            except LLMError as exc:
                 errors.append(f"{target.provider}/{target.model}: {exc}")
 
             if idx + 1 < len(targets):
@@ -480,27 +540,16 @@ class LLMClient:
 
         raise LLMError(f"All LLM targets failed for role '{role}': {' | '.join(errors)}")
 
-    def complete_json(
+    def _validate_or_repair_json(
         self,
         role: AllowedRole,
         messages: list[dict[str, str]],
         schema_model: type[T],
+        call_fn: Callable[[list[dict[str, str]], float | None], LLMResponse],
         *,
-        allow_failover: bool = False,
-        bypass_cache: bool = False,
         temperature: float | None = None,
-        max_tokens: int | None = None,
     ) -> tuple[T, LLMResponse]:
-        """Request JSON matching a Pydantic schema, retrying once with a repair prompt."""
-        response = self.chat(
-            role,
-            messages,
-            allow_failover=allow_failover,
-            bypass_cache=bypass_cache,
-            response_format={"type": "json_object"},
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        response = call_fn(messages, temperature)
         raw_text = _strip_json_fences(response.content)
         try:
             parsed = schema_model.model_validate_json(raw_text)
@@ -521,15 +570,7 @@ class LLMClient:
                     ),
                 },
             ]
-            repaired_resp = self.chat(
-                role,
-                repair_messages,
-                allow_failover=allow_failover,
-                bypass_cache=bypass_cache,
-                response_format={"type": "json_object"},
-                temperature=0.0,
-                max_tokens=max_tokens,
-            )
+            repaired_resp = call_fn(repair_messages, 0.0)
             repaired_raw = _strip_json_fences(repaired_resp.content)
             try:
                 parsed = schema_model.model_validate_json(repaired_raw)
@@ -538,3 +579,61 @@ class LLMClient:
                 raise LLMJSONValidationError(
                     f"JSON repair failed for role '{role}': {second_err}"
                 ) from second_err
+
+    def complete_json(
+        self,
+        role: AllowedRole,
+        messages: list[dict[str, str]],
+        schema_model: type[T],
+        *,
+        allow_failover: bool = False,
+        bypass_cache: bool = False,
+        stop_on_token_budget: bool = True,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[T, LLMResponse]:
+        """Request JSON matching a Pydantic schema, retrying once with a repair prompt."""
+        return self._validate_or_repair_json(
+            role,
+            messages,
+            schema_model,
+            lambda msgs, temp: self.chat(
+                role,
+                msgs,
+                allow_failover=allow_failover,
+                bypass_cache=bypass_cache,
+                stop_on_token_budget=stop_on_token_budget,
+                response_format={"type": "json_object"},
+                temperature=temp,
+                max_tokens=max_tokens,
+            ),
+            temperature=temperature,
+        )
+
+    def complete_json_target(
+        self,
+        role: AllowedRole,
+        target: ModelTarget,
+        messages: list[dict[str, str]],
+        schema_model: type[T],
+        *,
+        bypass_cache: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[T, LLMResponse]:
+        """Request JSON matching a schema against one explicit pinned ModelTarget."""
+        return self._validate_or_repair_json(
+            role,
+            messages,
+            schema_model,
+            lambda msgs, temp: self.chat_target(
+                role,
+                target,
+                msgs,
+                bypass_cache=bypass_cache,
+                response_format={"type": "json_object"},
+                temperature=temp,
+                max_tokens=max_tokens,
+            ),
+            temperature=temperature,
+        )

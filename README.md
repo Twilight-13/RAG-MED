@@ -31,18 +31,19 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 ## LLM Client Layer
 
 - Uses `httpx` directly against OpenAI-compatible `/chat/completions` endpoints for **Gemini API (Google AI Studio)** and **Groq** only (zero heavy provider SDKs; \$0 free-tier usage). See [docs/llm_providers.md](docs/llm_providers.md) for verified model IDs, base URLs, and rate limits.
-- **Role separation:** `question_gen` uses the strongest reliably available free Gemini model with sufficient daily quota (`gemini-3.5-flash-lite`), `judge` uses a Groq-hosted model from a different family (`openai/gpt-oss-120b`), and `answerer` uses Gemini primary with Groq fallback.
+- **Role separation:** `question_gen` uses `groq/openai/gpt-oss-120b` primary with `gemini-3.5-flash-lite` fallback (`200K` Groq daily token budget tracked with 10% reserve stop + cache resume), `judge` uses `groq/openai/gpt-oss-120b` (with `qwen/qwen3.8-27b` fallback for dual-vote checks alongside `gemini-3.5-flash-lite`), and `answerer` uses `gemini-3.5-flash-lite` primary with Groq fallback.
 - **Pinning vs. failover:** Eval and experiment runs pin the model (`allow_failover=False`) and record exact `provider`/`model`; failover is reserved for live demo mode (`allow_failover=True`).
-- **Safety & reliability:** Per-provider RPM/TPM/RPD rate limiting, `Retry-After`-aware exponential backoff, one-shot JSON schema repair, SHA-256 on-disk response caching (`data/cache/llm/`, bypassable for latency benchmarks), and JSONL call telemetry (`logs/llm_calls.jsonl`).
+- **Safety & reliability:** Per-provider RPM/TPM/RPD/TPD rate limiting (stopping gracefully when under 10% of Groq's daily token budget remains), `Retry-After`-aware exponential backoff, one-shot JSON schema repair, SHA-256 on-disk response caching (`data/cache/llm/`, bypassable for latency benchmarks), and JSONL call telemetry (`logs/llm_calls.jsonl`).
 
 ## Evaluation Protocol & Workflow
 
 See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
-- **Categories & minimums:** `single_doc` (50), `multi_doc` (10), `unanswerable_adjacent` (10), and `advice_seeking` (10), split deterministically into frozen `dev` (30) and `test` (50) sets bound to `corpus_sha256`.
+- **Categories & minimums:** `single_doc` (50), `multi_doc` (10), `unanswerable_ood` (4), `unanswerable_hard` (10), and `advice_seeking` (10), split deterministically into `dev` (30) and `test` (all remaining rows) bound to `corpus_sha256`.
 - **Workflow:**
-  1. `make eval-generate` -> samples stratified 150–350 word passages, verifies verbatim evidence quotes in `canonical_text`, cross-checks unanswerable candidates via top-10 dense + BM25 + cross-family judge, deduplicates (`cosine > 0.92`), and writes `eval/candidates.jsonl`.
-  2. `make eval-review-sheet` -> exports `eval/review/review.csv` (`utf-8-sig` for Excel) for human `keep` / `edit` / `drop` review.
-  3. `make eval-finalize` -> applies reviewer edits, re-verifies quotes and gold spans, validates protocol minimums, and writes `eval/dev.jsonl`, `eval/test.jsonl`, and `eval/eval_manifest.json`.
+  1. `make eval-generate` / `make eval-upgrade` -> samples stratified clinical passages, filters non-self-contained wording via regex + `judge` score (`>= 4`), verifies verbatim quotes, verifies `unanswerable_hard` via top-15 dense + BM25 + independent `gemini-3.5-flash-lite` and `qwen/qwen3.8-27b` votes, deduplicates (`cosine > 0.92`), and writes `eval/candidates.jsonl`.
+  2. `make eval-review-sheet` -> exports `eval/review/review.csv` (`utf-8-sig` for Excel, sorted by `type`) with `subtype`, `self_contained_score`, and `flags` for human `keep` / `edit` / `drop` review.
+  3. `make eval-pool` -> after human review, pools top-10 hybrid + top-10 dense evidence via pinned `gemini-3.5-flash-lite` on `keep`/`edit` answerable rows, verifies quotes in canonical offsets into `extra_gold_spans` (`source="pooled"`), and writes `eval/review/pool_flags.csv` for `non_unique` (`>= 3` other docs).
+  4. `make eval-finalize` -> applies reviewer edits, merges `gold_spans + extra_gold_spans`, records `n_relevant_docs`, validates tiered minimums, and writes `eval/dev.jsonl`, `eval/test.jsonl`, and `eval/eval_manifest.json`.
 
 ## Quick Start
 
@@ -65,10 +66,12 @@ See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
    make build-index CONFIG=fixed_256
    make search Q="How accurate is transcranial sonography in telling Parkinson's disease from essential tremor?" K=3 MODE=hybrid INDEX=section_256
    ```
-5. Generate, review, and finalize evaluation datasets:
+5. Generate, upgrade, review, pool evidence, and finalize evaluation datasets:
    ```bash
    make eval-generate
+   make eval-upgrade
    make eval-review-sheet
    # Edit eval/review/review.csv (`status` = keep | edit | drop), then:
+   make eval-pool
    make eval-finalize
    ```

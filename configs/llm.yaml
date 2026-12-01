@@ -18,29 +18,32 @@ providers:
   groq:
     base_url: "https://api.groq.com/openai/v1"
     api_key_env: "GROQ_API_KEY"
-    # Official Groq Free Plan limits for openai/gpt-oss-120b: 30 RPM, 1K RPD, 8K TPM, 200K TPD.
+    # Official Groq Free Plan limits for openai/gpt-oss-120b & qwen/qwen3.8-27b:
+    # 30 RPM, 1K RPD, 8K TPM, 200K TPD. Stop gracefully when <10% of TPD remains (180K).
     rpm: 25
     rpd: 950
     tpm: 7500
+    tpd: 200000
+    tpd_stop_reserve_fraction: 0.10
     timeout_seconds: 60.0
     max_retries: 4
 
 roles:
-  # Strongest available Gemini free model with >20 RPD and reliable <1s latency (verified 2026-11-30):
-  # gemini-3-flash-preview has 20 RPD Free Tier cap; 3.5/3.6/3.7-flash hit >20-45s ReadTimeouts
+  # Stronger question generation via Groq openai/gpt-oss-120b primary; Gemini flash-lite fallback
   question_gen:
     primary:
-      provider: "gemini"
-      model: "gemini-3.5-flash-lite"
+      provider: "groq"
+      model: "openai/gpt-oss-120b"
       temperature: 0.2
-      max_tokens: 1024
+      max_tokens: 1536
     fallbacks:
       - provider: "gemini"
-        model: "gemini-3.1-flash-lite"
+        model: "gemini-3.5-flash-lite"
         temperature: 0.2
         max_tokens: 1024
 
   # Groq-hosted production model from a different family (OpenAI GPT-OSS) than Gemini answerer
+  # Verified live qwen/qwen3.8-27b endpoint for dual-vote unanswerable checks (2026-12-01)
   judge:
     primary:
       provider: "groq"

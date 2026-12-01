@@ -16,9 +16,13 @@ from evidence_desk.llm.config import (
     RoleChainConfig,
     load_llm_config,
 )
-from evidence_desk.llm.rate_limit import ProviderRateLimiter
+from evidence_desk.llm.rate_limit import (
+    DailyTokenBudgetExceededError,
+    ProviderRateLimiter,
+)
 
 __all__ = [
+    "DailyTokenBudgetExceededError",
     "LLMCache",
     "LLMClient",
     "LLMConfig",

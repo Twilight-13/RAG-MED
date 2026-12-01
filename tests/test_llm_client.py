@@ -8,6 +8,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from evidence_desk.llm import (
+    DailyTokenBudgetExceededError,
     LLMClient,
     LLMConfig,
     LLMError,
@@ -206,7 +207,7 @@ def test_gemini_rpm_vs_daily_429_classification(tmp_path: Path) -> None:
             http_client=http_client,
             sleep_fn=sleeps.append,
         )
-        r_rpm = client.chat("question_gen", [{"role": "user", "content": "test rpm"}])
+        r_rpm = client.chat("answerer", [{"role": "user", "content": "test rpm"}])
         assert r_rpm.content == "rpm recovered"
         assert sleeps == [12.5]
 
@@ -275,7 +276,7 @@ def test_complete_json_repairs_invalid_output_once(tmp_path: Path) -> None:
         )
         assert obj == _ToySchema(answer="fixed", score=5)
         assert calls["n"] == 2
-        assert resp.provider == "gemini"
+        assert resp.provider == cfg.roles["question_gen"].primary.provider
 
         # If repair also fails, raises LLMJSONValidationError
         calls["n"] = 2
@@ -286,3 +287,44 @@ def test_complete_json_repairs_invalid_output_once(tmp_path: Path) -> None:
                 _ToySchema,
                 bypass_cache=True,
             )
+
+
+def test_daily_token_budget_reserve_stop_and_log_seeding(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=0)
+    cfg.providers["groq"].tpd = 1000
+    cfg.providers["groq"].tpd_stop_reserve_fraction = 0.10
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_ok_body("groq ok", prompt_tok=800, comp_tok=105))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=lambda _: None,
+        )
+        # First call uses 905/1000 tokens (9.5% remaining <= 10% reserve)
+        r1 = client.chat("question_gen", [{"role": "user", "content": "first"}])
+        assert r1.provider == "groq"
+        assert client.daily_usage("groq")["daily_tokens"] == 905
+
+        # Next Groq call must stop even with allow_failover=True when stop_on_token_budget=True
+        with pytest.raises(DailyTokenBudgetExceededError):
+            client.chat(
+                "question_gen",
+                [{"role": "user", "content": "second"}],
+                allow_failover=True,
+                stop_on_token_budget=True,
+            )
+
+        # Fresh client on same log seeds 905 tokens and enforces the same stop floor
+        restarted = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=lambda _: None,
+        )
+        assert restarted.daily_usage("groq")["daily_tokens"] == 905
+        with pytest.raises(DailyTokenBudgetExceededError):
+            restarted.chat("question_gen", [{"role": "user", "content": "third"}])

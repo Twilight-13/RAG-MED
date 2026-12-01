@@ -40,6 +40,8 @@ class ProviderConfig(BaseModel):
     rpm: int = Field(ge=1)
     rpd: int = Field(ge=1)
     tpm: int = Field(default=250_000, ge=1)
+    tpd: int | None = Field(default=None, ge=1)
+    tpd_stop_reserve_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
     timeout_seconds: float = Field(default=60.0, gt=0.0)
     max_retries: int = Field(default=4, ge=0)
 
