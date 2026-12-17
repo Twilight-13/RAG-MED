@@ -353,7 +353,10 @@ def test_per_model_quotas_reasoning_effort_and_cli_llm_usage(
             return httpx.Response(200, json=_ok_body("oss ok", prompt_tok=850, comp_tok=60))
         return httpx.Response(200, json=_ok_body("qwen ok", prompt_tok=40, comp_tok=10))
 
-    day_fn = lambda: "2026-12-01"  # noqa: E731
+    from datetime import UTC, datetime
+
+    day_str = datetime.now(tz=UTC).date().isoformat()
+    day_fn = lambda: day_str  # noqa: E731
     limiter = ProviderRateLimiter(day_fn=day_fn, sleep_fn=lambda _: None)
 
     with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:

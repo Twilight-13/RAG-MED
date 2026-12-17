@@ -1,11 +1,14 @@
-"""Pure-Python/NumPy BM25 lexical index backed by rank-bm25."""
+"""Lexical BM25 index backends (rank-bm25 and bm25s) sharing deterministic tokenization."""
 
 import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal, Protocol
 
 from rank_bm25 import BM25Okapi
+
+BM25Backend = Literal["rank_bm25", "bm25s"]
 
 _BM25_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -15,14 +18,37 @@ def tokenize_bm25(text: str) -> list[str]:
     return _BM25_TOKEN_RE.findall(text.lower())
 
 
+def normalize_bm25_backend(backend: str) -> BM25Backend:
+    """Normalize backend aliases ('rank-bm25', 'rank_bm25', 'bm25s') to BM25Backend."""
+    cleaned = backend.strip().lower().replace("-", "_")
+    if cleaned not in {"rank_bm25", "bm25s"}:
+        raise ValueError(f"Unsupported BM25 backend '{backend}'; expected rank_bm25 or bm25s")
+    return cleaned  # type: ignore[return-value]
+
+
+class LexicalIndex(Protocol):
+    """Protocol implemented by both rank-bm25 and bm25s lexical indexes."""
+
+    @property
+    def size(self) -> int: ...
+
+    def search(self, query: str, top_k: int) -> list[tuple[int, float]]: ...
+
+    def save(self, directory: Path) -> Path: ...
+
+
 class BM25Index:
-    """BM25Okapi lexical index with JSON persistence."""
+    """BM25Okapi lexical index backed by rank-bm25 with JSON persistence."""
 
     FILENAME = "bm25_index.json"
 
     def __init__(self, tokenized_corpus: list[list[str]]) -> None:
         self.tokenized_corpus = tokenized_corpus
         self._bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
+
+    @property
+    def size(self) -> int:
+        return len(self.tokenized_corpus)
 
     @classmethod
     def build(cls, texts: Sequence[str]) -> "BM25Index":
@@ -69,3 +95,124 @@ class BM25Index:
         path = directory / cls.FILENAME
         payload = json.loads(path.read_text(encoding="utf-8"))
         return cls(payload["corpus"])
+
+
+class BM25SIndex:
+    """Eager sparse BM25 index backed by ``bm25s`` (Lucene BM25, shared ``tokenize_bm25``)."""
+
+    DIRNAME = "bm25s_index"
+    META_FILENAME = "meta.json"
+
+    def __init__(self, retriever, corpus_size: int) -> None:
+        self._retriever = retriever
+        self._corpus_size = corpus_size
+
+    @property
+    def size(self) -> int:
+        return self._corpus_size
+
+    @classmethod
+    def from_tokenized(cls, tokenized_corpus: list[list[str]]) -> "BM25SIndex":
+        import bm25s
+
+        if not tokenized_corpus:
+            return cls(retriever=None, corpus_size=0)
+        retriever = bm25s.BM25(method="lucene")
+        # bm25s rejects empty inner doc token lists if corpus has zero vocab
+        safe_tokens = [toks if toks else [""] for toks in tokenized_corpus]
+        retriever.index(safe_tokens, create_empty_token=True, show_progress=False)
+        return cls(retriever=retriever, corpus_size=len(tokenized_corpus))
+
+    @classmethod
+    def build(cls, texts: Sequence[str]) -> "BM25SIndex":
+        return cls.from_tokenized([tokenize_bm25(text) for text in texts])
+
+    def search(self, query: str, top_k: int) -> list[tuple[int, float]]:
+        if top_k <= 0 or self._retriever is None or self._corpus_size == 0:
+            return []
+        q_tokens = tokenize_bm25(query)
+        if not q_tokens:
+            return []
+        k_req = min(top_k, self._corpus_size)
+        results = self._retriever.retrieve([q_tokens], k=k_req, show_progress=False)
+        ids_arr, scores_arr = results[0], results[1]
+        positives = [
+            (int(doc_idx), float(score))
+            for doc_idx, score in zip(ids_arr[0], scores_arr[0], strict=True)
+            if float(score) > 0.0
+        ]
+        positives.sort(key=lambda item: (-item[1], item[0]))
+        return positives[:top_k]
+
+    def save(self, directory: Path) -> Path:
+        out_dir = directory / self.DIRNAME
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if self._retriever is not None:
+            self._retriever.save(str(out_dir), allow_pickle=False, show_progress=False)
+        meta_path = out_dir / self.META_FILENAME
+        meta_tmp = out_dir / f"{self.META_FILENAME}.tmp"
+        meta_tmp.write_text(
+            json.dumps(
+                {
+                    "library": "bm25s",
+                    "method": "lucene",
+                    "tokenizer": "lowercase_alphanumeric",
+                    "corpus_size": self._corpus_size,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        meta_tmp.replace(meta_path)
+        return out_dir
+
+    @classmethod
+    def load(cls, directory: Path) -> "BM25SIndex":
+        import bm25s
+
+        out_dir = directory / cls.DIRNAME
+        meta = json.loads((out_dir / cls.META_FILENAME).read_text(encoding="utf-8"))
+        corpus_size = int(meta["corpus_size"])
+        if corpus_size == 0:
+            return cls(retriever=None, corpus_size=0)
+        retriever = bm25s.BM25.load(
+            str(out_dir), load_corpus=False, mmap=False, allow_pickle=False, show_progress=False
+        )
+        return cls(retriever=retriever, corpus_size=corpus_size)
+
+
+def load_lexical_index(
+    directory: Path,
+    backend: str = "rank_bm25",
+    *,
+    fallback_texts: Sequence[str] | None = None,
+) -> LexicalIndex:
+    """Load requested lexical backend, lazily materializing bm25s from existing corpus tokens."""
+    norm_backend = normalize_bm25_backend(backend)
+    if norm_backend == "rank_bm25":
+        json_path = directory / BM25Index.FILENAME
+        if json_path.exists():
+            return BM25Index.load(directory)
+        if fallback_texts is not None:
+            idx = BM25Index.build(fallback_texts)
+            idx.save(directory)
+            return idx
+        raise FileNotFoundError(f"BM25 index not found: {json_path}")
+
+    meta_path = directory / BM25SIndex.DIRNAME / BM25SIndex.META_FILENAME
+    if meta_path.exists():
+        return BM25SIndex.load(directory)
+
+    rank_json = directory / BM25Index.FILENAME
+    if rank_json.exists():
+        payload = json.loads(rank_json.read_text(encoding="utf-8"))
+        idx = BM25SIndex.from_tokenized(payload["corpus"])
+        idx.save(directory)
+        return idx
+
+    if fallback_texts is not None:
+        idx = BM25SIndex.build(fallback_texts)
+        idx.save(directory)
+        return idx
+
+    raise FileNotFoundError(f"BM25S index and fallback tokens not found in {directory}")

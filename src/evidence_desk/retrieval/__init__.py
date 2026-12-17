@@ -1,6 +1,14 @@
 """Retrieval package exporting canonical text, chunking, embeddings, indexes, and search."""
 
-from evidence_desk.retrieval.bm25_index import BM25Index, tokenize_bm25
+from evidence_desk.retrieval.bm25_index import (
+    BM25Backend,
+    BM25Index,
+    BM25SIndex,
+    LexicalIndex,
+    load_lexical_index,
+    normalize_bm25_backend,
+    tokenize_bm25,
+)
 from evidence_desk.retrieval.canonical import CanonicalDocument, SectionSpan, canonical_text
 from evidence_desk.retrieval.chunking import (
     CHUNKERS,
@@ -23,32 +31,58 @@ from evidence_desk.retrieval.embeddings import (
 )
 from evidence_desk.retrieval.hybrid import rrf_fuse
 from evidence_desk.retrieval.index_io import (
+    DEFAULT_FUSION_POOL_K,
+    DEFAULT_RERANK_POOL_K,
+    LoadedSearchIndex,
     SearchHit,
     SearchMode,
     SearchResult,
+    apply_per_doc_cap,
+    build_all_indexes,
     build_index,
+    load_search_index,
     search_index,
+)
+from evidence_desk.retrieval.reranker import (
+    DEFAULT_RERANK_MODEL,
+    SUPPORTED_SMALL_RERANKERS,
+    FakeReranker,
+    FastEmbedReranker,
+    Reranker,
 )
 from evidence_desk.retrieval.vector_index import ExactNumpyIndex, VectorIndex
 
 __all__ = [
     "CHUNKERS",
     "DEFAULT_EMBED_MODEL",
+    "DEFAULT_FUSION_POOL_K",
+    "DEFAULT_RERANK_MODEL",
+    "DEFAULT_RERANK_POOL_K",
+    "SUPPORTED_SMALL_RERANKERS",
     "ApproximateTokenCounter",
+    "BM25Backend",
     "BM25Index",
+    "BM25SIndex",
     "CanonicalDocument",
     "ChunkRecord",
     "ChunkingConfig",
     "Embedder",
     "ExactNumpyIndex",
     "FakeEmbedder",
+    "FakeReranker",
+    "FastEmbedReranker",
     "FastEmbedder",
+    "LexicalIndex",
+    "LoadedSearchIndex",
+    "Reranker",
     "SearchHit",
     "SearchMode",
     "SearchResult",
     "SectionSpan",
     "TokenCounter",
     "VectorIndex",
+    "apply_per_doc_cap",
+    "build_all_indexes",
     "build_index",
     "canonical_text",
     "chunk_corpus",
@@ -56,6 +90,9 @@ __all__ = [
     "format_citation_line",
     "format_embed_text",
     "load_chunking_config",
+    "load_lexical_index",
+    "load_search_index",
+    "normalize_bm25_backend",
     "resolve_model_prefixes",
     "rrf_fuse",
     "search_index",

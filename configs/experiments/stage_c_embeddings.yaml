@@ -1,0 +1,22 @@
+# Stage C: Compare verified fastembed embedding models on winning chunker/config
+stage: "stage_c"
+baseline_config_id: "section_256__bge_small"
+variants:
+  - config_id: "section_256__bge_small"
+    chunker: "section_256"
+    index_ref: "section_256"
+    embedding_model: "BAAI/bge-small-en-v1.5"
+    mode: "hybrid"
+    fusion_pool_k: 30
+  - config_id: "section_256__minilm_l6"
+    chunker: "section_256"
+    index_ref: "section_256__minilm_l6"
+    embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+    mode: "hybrid"
+    fusion_pool_k: 30
+  - config_id: "section_256__bge_base"
+    chunker: "section_256"
+    index_ref: "section_256__bge_base"
+    embedding_model: "BAAI/bge-base-en-v1.5"
+    mode: "hybrid"
+    fusion_pool_k: 30

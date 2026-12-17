@@ -1,0 +1,57 @@
+# Stage B: Rerankers, per_doc_cap (none/1/2/3), & BM25 backend on section_256 (update chunker if Stage A picks another)
+stage: "stage_b"
+baseline_config_id: "section_256__hybrid"
+variants:
+  - config_id: "section_256__dense"
+    chunker: "section_256"
+    mode: "dense"
+  - config_id: "section_256__bm25__rank_bm25"
+    chunker: "section_256"
+    mode: "bm25"
+    bm25_backend: "rank_bm25"
+  - config_id: "section_256__bm25__bm25s"
+    chunker: "section_256"
+    mode: "bm25"
+    bm25_backend: "bm25s"
+  - config_id: "section_256__hybrid"
+    chunker: "section_256"
+    mode: "hybrid"
+    fusion_pool_k: 30
+  - config_id: "section_256__dense_rerank__minilm"
+    chunker: "section_256"
+    mode: "dense+rerank"
+    reranker: "Xenova/ms-marco-MiniLM-L-6-v2"
+    rerank_pool_k: 30
+  - config_id: "section_256__hybrid_rerank__minilm"
+    chunker: "section_256"
+    mode: "hybrid+rerank"
+    reranker: "Xenova/ms-marco-MiniLM-L-6-v2"
+    fusion_pool_k: 30
+    rerank_pool_k: 30
+  - config_id: "section_256__hybrid_rerank__jina_tiny"
+    chunker: "section_256"
+    mode: "hybrid+rerank"
+    reranker: "jinaai/jina-reranker-v1-tiny-en"
+    fusion_pool_k: 30
+    rerank_pool_k: 30
+  - config_id: "section_256__hybrid_rerank__cap1"
+    chunker: "section_256"
+    mode: "hybrid+rerank"
+    reranker: "Xenova/ms-marco-MiniLM-L-6-v2"
+    per_doc_cap: 1
+    fusion_pool_k: 30
+    rerank_pool_k: 30
+  - config_id: "section_256__hybrid_rerank__cap2"
+    chunker: "section_256"
+    mode: "hybrid+rerank"
+    reranker: "Xenova/ms-marco-MiniLM-L-6-v2"
+    per_doc_cap: 2
+    fusion_pool_k: 30
+    rerank_pool_k: 30
+  - config_id: "section_256__hybrid_rerank__cap3"
+    chunker: "section_256"
+    mode: "hybrid+rerank"
+    reranker: "Xenova/ms-marco-MiniLM-L-6-v2"
+    per_doc_cap: 3
+    fusion_pool_k: 30
+    rerank_pool_k: 30

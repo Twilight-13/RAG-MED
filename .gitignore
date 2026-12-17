@@ -6,6 +6,9 @@
 # Corpus data & downloaded caches
 data/
 logs/
+mlruns/
+mlartifacts/
+eval/smoke.jsonl
 
 # Python environments & caches
 .venv/

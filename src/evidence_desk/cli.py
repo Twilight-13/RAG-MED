@@ -1,16 +1,22 @@
 """Command-line interface for evidence-desk ingestion, reporting, indexing, and search."""
 
 import argparse
+import os
 import re
+import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
 from evidence_desk.eval import (
+    export_smoke_eval_set,
     finalize_eval_set,
     generate_eval_candidates,
+    load_experiment_suite,
     merge_export_review_csv,
     pool_eval_evidence,
+    run_experiment_suite,
     upgrade_eval_candidates,
 )
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
@@ -18,6 +24,7 @@ from evidence_desk.llm import LLMClient, load_llm_config
 from evidence_desk.retrieval import (
     DEFAULT_EMBED_MODEL,
     FastEmbedder,
+    build_all_indexes,
     build_index,
     load_chunking_config,
     search_index,
@@ -96,9 +103,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default RRF smoothing constant stored in manifest.json.",
     )
 
+    build_all_cmd = subparsers.add_parser(
+        "build-all-indexes",
+        help="Build missing chunking indexes and skip any matching corpus_sha256.",
+    )
+    build_all_cmd.add_argument("--configs-dir", type=Path, default=Path("configs/chunking"))
+    build_all_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    build_all_cmd.add_argument("--documents", type=Path, default=None)
+    build_all_cmd.add_argument("--model", type=str, default=DEFAULT_EMBED_MODEL)
+    build_all_cmd.add_argument("--out-base-dir", type=Path, default=Path("data/indexes"))
+    build_all_cmd.add_argument("--rrf-k", type=int, default=60)
+
     search_cmd = subparsers.add_parser(
         "search",
-        help="Search a built index using dense, bm25, or hybrid retrieval.",
+        help="Search a built index using dense, bm25, hybrid, dense+rerank, or hybrid+rerank.",
     )
     search_cmd.add_argument(
         "--index",
@@ -120,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search_cmd.add_argument(
         "--mode",
-        choices=["dense", "bm25", "hybrid"],
+        choices=["dense", "bm25", "hybrid", "dense+rerank", "hybrid+rerank"],
         default="hybrid",
         help="Retrieval mode.",
     )
@@ -130,6 +148,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for RRF constant k (default: manifest value).",
     )
+    search_cmd.add_argument("--reranker", type=str, default=None)
+    search_cmd.add_argument("--bm25-backend", default="rank_bm25")
+    search_cmd.add_argument("--per-doc-cap", type=int, default=None)
+    search_cmd.add_argument("--pool-k", type=int, default=30)
 
     usage_cmd = subparsers.add_parser(
         "llm-usage",
@@ -192,6 +214,39 @@ def build_parser() -> argparse.ArgumentParser:
     ev_fin.add_argument("--out-dir", type=Path, default=Path("eval"))
     ev_fin.add_argument("--seed", type=int, default=42)
     ev_fin.add_argument("--dev-size", type=int, default=30)
+
+    ev_smoke = subparsers.add_parser(
+        "eval-smoke-export",
+        help="Export answerable rows from eval/candidates.jsonl to eval/smoke.jsonl.",
+    )
+    ev_smoke.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_smoke.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_smoke.add_argument("--out", type=Path, default=Path("eval/smoke.jsonl"))
+
+    ev_ret = subparsers.add_parser(
+        "eval-retrieve",
+        help="Run config-driven retrieval evaluation with MLflow and static markdown/JSON reports.",
+    )
+    ev_ret.add_argument(
+        "--suite",
+        type=Path,
+        default=Path("configs/experiments/smoke_existing.yaml"),
+    )
+    ev_ret.add_argument("--eval-file", type=Path, default=Path("eval/smoke.jsonl"))
+    ev_ret.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_ret.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
+    ev_ret.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
+    ev_ret.add_argument("--out-dir", type=Path, default=Path("docs/results"))
+    ev_ret.add_argument("--bootstrap-resamples", type=int, default=1000)
+    ev_ret.add_argument("--seed", type=int, default=42)
+    ev_ret.add_argument("--smoke", action="store_true")
+
+    ml_ui = subparsers.add_parser(
+        "mlflow-ui",
+        help="Launch the local MLflow tracking UI against mlruns/.",
+    )
+    ml_ui.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
+    ml_ui.add_argument("--port", type=int, default=5000)
     return parser
 
 
@@ -265,6 +320,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "build-all-indexes":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        docs_path = args.documents or corpus_cfg.documents_path
+        summaries = build_all_indexes(
+            documents_path=docs_path,
+            configs_dir=args.configs_dir,
+            out_base_dir=args.out_base_dir,
+            corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+            model_name=args.model,
+            rrf_k=args.rrf_k,
+        )
+        print(f"[run_id={run_id}] build-all-indexes completed:")
+        for item in summaries:
+            print(
+                f"  {item['index_name']}: status={item['status']} "
+                f"chunks={item['chunk_count']} ({item['manifest_path']})"
+            )
+        return 0
+
     if args.command == "search":
         if args.k <= 0:
             parser.error("--k must be a positive integer")
@@ -278,6 +354,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             top_k=args.k,
             mode=args.mode,
             rrf_k=args.rrf_k,
+            rerank_model=args.reranker,
+            bm25_backend=args.bm25_backend,
+            fusion_pool_k=args.pool_k,
+            rerank_pool_k=args.pool_k,
+            per_doc_cap=args.per_doc_cap,
         )
         print(
             f"[run_id={run_id}] index={result.index_name} mode={result.mode} "
@@ -294,7 +375,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"Latencies (ms): load={timings['load_ms']} embed={timings['embed_ms']} "
             f"dense={timings['dense_ms']} bm25={timings['bm25_ms']} "
-            f"fusion={timings['fusion_ms']} total={timings['total_ms']}"
+            f"fusion={timings['fusion_ms']} rerank={timings['rerank_ms']} "
+            f"total={timings['total_ms']}"
         )
         return 0
 
@@ -452,6 +534,74 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"[run_id={run_id}] Finalized eval splits at {args.out_dir} | "
             f"splits={manifest['counts_by_split']} types={manifest['counts_by_type']}"
+        )
+        return 0
+
+    if args.command == "eval-smoke-export":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        smoke_info = export_smoke_eval_set(
+            candidates_path=args.candidates,
+            corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+            documents_path=corpus_cfg.documents_path,
+            out_path=args.out,
+        )
+        print(
+            f"[run_id={run_id}] {smoke_info['label']} | exported {smoke_info['count']} "
+            f"answerable rows (single_doc={smoke_info['single_doc']}, "
+            f"multi_doc={smoke_info['multi_doc']}) to {smoke_info['output_path']}"
+        )
+        return 0
+
+    if args.command == "eval-retrieve":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        suite = load_experiment_suite(args.suite)
+        results = run_experiment_suite(
+            suite,
+            eval_file_path=args.eval_file,
+            corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+            documents_path=corpus_cfg.documents_path,
+            index_base_dir=args.index_base_dir,
+            mlruns_dir=args.mlruns_dir,
+            out_results_dir=args.out_dir,
+            is_smoke=True if args.smoke else None,
+            bootstrap_resamples=args.bootstrap_resamples,
+            seed=args.seed,
+        )
+        notice = " [SMOKE - harness check only]" if results[0].is_smoke else ""
+        print(
+            f"[run_id={run_id}] Retrieval eval stage={suite.stage}{notice} "
+            f"completed ({len(results)} configs). Reports in {args.out_dir}"
+        )
+        for res in results:
+            mrr = res.metric_summaries["span_mrr"]["mean"]
+            p95 = res.latency_summary["total"]["p95_ms"]
+            print(
+                f"  {res.config.config_id}: span_mrr={mrr:.4f} "
+                f"span_hit@10={res.metric_summaries['span_hit_at_10']['mean']:.4f} "
+                f"p95_ms={p95:.2f} mlflow_run={res.mlflow_run_id}"
+            )
+        return 0
+
+    if args.command == "mlflow-ui":
+        os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
+        args.mlruns_dir.mkdir(parents=True, exist_ok=True)
+        uri = args.mlruns_dir.resolve().as_uri()
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mlflow",
+                "ui",
+                "--backend-store-uri",
+                uri,
+                "--port",
+                str(args.port),
+            ],
+            check=True,
         )
         return 0
 

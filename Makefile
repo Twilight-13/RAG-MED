@@ -11,7 +11,10 @@ INDEX ?= section_256
 K ?= 5
 MODE ?= hybrid
 
-.PHONY: install lint test ingest-sample ingest-full corpus-report build-index search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize
+SUITE ?= configs/experiments/smoke_existing.yaml
+EVAL_FILE ?= eval/smoke.jsonl
+
+.PHONY: install lint test ingest-sample ingest-full corpus-report build-index build-all-indexes search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize eval-smoke-export eval-retrieve mlflow-ui
 
 install:
 	$(SYS_PYTHON) -c "import pathlib, venv; pathlib.Path('.venv').exists() or venv.create('.venv', with_pip=True)"
@@ -37,6 +40,9 @@ corpus-report:
 build-index:
 	"$(VENV_PYTHON)" -m evidence_desk build-index --config "$(CONFIG)"
 
+build-all-indexes:
+	"$(VENV_PYTHON)" -m evidence_desk build-all-indexes
+
 search:
 	"$(VENV_PYTHON)" -m evidence_desk search --index "$(INDEX)" --query "$(Q)" --k $(K) --mode $(MODE)
 
@@ -57,3 +63,12 @@ eval-review-sheet:
 
 eval-finalize:
 	"$(VENV_PYTHON)" -m evidence_desk eval-finalize
+
+eval-smoke-export:
+	"$(VENV_PYTHON)" -m evidence_desk eval-smoke-export
+
+eval-retrieve:
+	"$(VENV_PYTHON)" -m evidence_desk eval-retrieve --suite "$(SUITE)" --eval-file "$(EVAL_FILE)"
+
+mlflow-ui:
+	"$(VENV_PYTHON)" -m evidence_desk mlflow-ui

@@ -1,5 +1,16 @@
 """Evaluation dataset sampling, candidate generation, review export, and split finalization."""
 
+from evidence_desk.eval.experiments import (
+    ConfigEvalResult,
+    ExperimentSuiteConfig,
+    RetrievalVariantConfig,
+    attach_paired_differences,
+    evaluate_retrieval_config,
+    load_experiment_suite,
+    log_result_to_mlflow,
+    run_experiment_suite,
+    write_stage_reports,
+)
 from evidence_desk.eval.generate import (
     GenerationSummary,
     UpgradeSummary,
@@ -26,6 +37,16 @@ from evidence_desk.eval.models import (
     is_chunk_span_hit,
 )
 from evidence_desk.eval.pooling import PoolSummary, pool_eval_evidence
+from evidence_desk.eval.retrieval_metrics import (
+    AnswerableQueryMetrics,
+    bootstrap_confidence_interval,
+    compute_rank_agreement,
+    evaluate_answerable_query,
+    paired_bootstrap_difference,
+    span_overlaps_chunk,
+    span_relevance_grade,
+    summarize_latencies,
+)
 from evidence_desk.eval.review import (
     ReviewExportSummary,
     export_review_csv,
@@ -39,6 +60,7 @@ from evidence_desk.eval.sampling import (
     select_multi_doc_pairs,
     verify_quote_in_canonical,
 )
+from evidence_desk.eval.smoke import export_smoke_eval_set, load_eval_examples
 
 __all__ = [
     "CANDIDATE_TARGETS",
@@ -49,28 +71,47 @@ __all__ = [
     "STEP3C_TARGET_UNANSWERABLE_HARD",
     "STEP3C_TARGET_UNANSWERABLE_OOD",
     "UNANSWERABLE_SUBTYPE_MINIMUMS",
+    "AnswerableQueryMetrics",
     "CandidateRecord",
+    "ConfigEvalResult",
     "EvalExample",
+    "ExperimentSuiteConfig",
     "GenerationSummary",
     "GoldSpan",
     "JudgeVoteRecord",
     "PoolSummary",
     "QuestionType",
+    "RetrievalVariantConfig",
     "ReviewExportSummary",
     "SampledPassage",
     "UnanswerableSubtype",
     "UpgradeSummary",
     "all_gold_spans",
+    "attach_paired_differences",
+    "bootstrap_confidence_interval",
+    "compute_rank_agreement",
+    "evaluate_answerable_query",
+    "evaluate_retrieval_config",
     "export_review_csv",
+    "export_smoke_eval_set",
     "finalize_eval_set",
     "generate_eval_candidates",
     "has_banned_deictic_phrase",
     "is_chunk_span_hit",
     "load_candidates",
+    "load_eval_examples",
+    "load_experiment_suite",
+    "log_result_to_mlflow",
     "merge_export_review_csv",
+    "paired_bootstrap_difference",
     "pool_eval_evidence",
+    "run_experiment_suite",
     "sample_stratified_passages",
     "select_multi_doc_pairs",
+    "span_overlaps_chunk",
+    "span_relevance_grade",
+    "summarize_latencies",
     "upgrade_eval_candidates",
     "verify_quote_in_canonical",
+    "write_stage_reports",
 ]
