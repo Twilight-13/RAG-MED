@@ -13,8 +13,13 @@ MODE ?= hybrid
 
 SUITE ?= configs/experiments/smoke_existing.yaml
 EVAL_FILE ?= eval/smoke.jsonl
+SMOKE ?=
+INCLUDE_BASE ?=
+FORCE ?=
+SPLIT ?= all
+PARAPHRASED_FILE ?=
 
-.PHONY: install lint test ingest-sample ingest-full corpus-report build-index build-all-indexes search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize eval-smoke-export eval-retrieve mlflow-ui
+.PHONY: install lint test ingest-sample ingest-full corpus-report build-index build-all-indexes search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize eval-smoke-export eval-retrieve run-stages run-final-test eval-paraphrase mlflow-ui
 
 install:
 	$(SYS_PYTHON) -c "import pathlib, venv; pathlib.Path('.venv').exists() or venv.create('.venv', with_pip=True)"
@@ -69,6 +74,15 @@ eval-smoke-export:
 
 eval-retrieve:
 	"$(VENV_PYTHON)" -m evidence_desk eval-retrieve --suite "$(SUITE)" --eval-file "$(EVAL_FILE)"
+
+run-stages:
+	"$(VENV_PYTHON)" -m evidence_desk run-stages $(if $(SMOKE),--smoke,) $(if $(INCLUDE_BASE),--include-base,)
+
+run-final-test:
+	"$(VENV_PYTHON)" -m evidence_desk run-final-test $(if $(SMOKE),--smoke,) $(if $(FORCE),--force,) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)
+
+eval-paraphrase:
+	"$(VENV_PYTHON)" -m evidence_desk eval-paraphrase --split "$(SPLIT)"
 
 mlflow-ui:
 	"$(VENV_PYTHON)" -m evidence_desk mlflow-ui

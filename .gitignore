@@ -9,6 +9,8 @@ logs/
 mlruns/
 mlartifacts/
 eval/smoke.jsonl
+eval/smoke_paraphrased.jsonl
+eval/smoke_final_test.lock.json
 
 # Python environments & caches
 .venv/

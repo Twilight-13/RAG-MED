@@ -179,7 +179,7 @@ def summarize_latencies(
     per_query_timings: Sequence[dict[str, float]],
 ) -> dict[str, dict[str, float]]:
     """Compute p50 and p95 latencies (ms) for each stage across uncached warm queries."""
-    stages = ("embed", "dense", "bm25", "fusion", "rerank", "total")
+    stages = ("embed", "dense", "bm25", "fusion", "rerank", "total", "cpu")
     summary: dict[str, dict[str, float]] = {}
     for stage in stages:
         key = f"{stage}_ms"

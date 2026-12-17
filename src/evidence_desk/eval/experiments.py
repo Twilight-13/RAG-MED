@@ -94,6 +94,37 @@ def load_experiment_suite(path: Path) -> ExperimentSuiteConfig:
     return ExperimentSuiteConfig.model_validate(raw)
 
 
+def format_config_id(
+    chunker: str,
+    embedding_model: str,
+    mode: SearchMode,
+    *,
+    reranker: str | None = None,
+    rerank_pool_k: int | None = None,
+    per_doc_cap: int | None = None,
+    bm25_backend: BM25Backend = "rank_bm25",
+) -> str:
+    """Build deterministic config ID encoding chunker, embedder, mode, reranker, and BM25."""
+    emb_slug = embedding_model.split("/")[-1].lower()
+    rr_slug = reranker.split("/")[-1].lower() if reranker else "none"
+    pool_slug = f"pool{rerank_pool_k}" if rerank_pool_k is not None else "pool_none"
+    cap_slug = f"cap{per_doc_cap}" if per_doc_cap is not None else "cap_none"
+    bm25_slug = normalize_bm25_backend(bm25_backend)
+    return f"{chunker}__{emb_slug}__{mode}__{rr_slug}__{pool_slug}__{cap_slug}__{bm25_slug}"
+
+
+@dataclass(frozen=True)
+class StageSelectionTrace:
+    """Audit record for Step 4b noise-aware stage selection."""
+
+    rule: str
+    best_mrr_config_id: str
+    within_noise_config_ids: list[str]
+    winner_config_id: str
+    runner_up_config_id: str
+    rows: list[dict[str, Any]]
+
+
 @dataclass
 class ConfigEvalResult:
     """Complete evaluation outcome for one RetrievalVariantConfig on one eval split."""
@@ -109,8 +140,10 @@ class ConfigEvalResult:
     chunk_config: dict[str, Any]
     index_throughput: dict[str, Any]
     answerable_metrics: dict[str, AnswerableQueryMetrics]
+    index_bytes: int = 0
     metric_summaries: dict[str, dict[str, float]] = field(default_factory=dict)
     paired_diffs: dict[str, dict[str, float]] = field(default_factory=dict)
+    paired_diffs_vs_best: dict[str, dict[str, float]] = field(default_factory=dict)
     latency_summary: dict[str, dict[str, float]] = field(default_factory=dict)
     per_query_rows: list[dict[str, Any]] = field(default_factory=list)
     bm25_rankings: list[list[str]] = field(default_factory=list)
@@ -262,6 +295,7 @@ def evaluate_retrieval_config(
                     "fusion_ms": search_res.timings_ms["fusion_ms"],
                     "rerank_ms": search_res.timings_ms["rerank_ms"],
                     "total_ms": search_res.timings_ms["total_ms"],
+                    "cpu_ms": search_res.timings_ms.get("cpu_ms", 0.0),
                 }
             )
         else:
@@ -304,6 +338,7 @@ def evaluate_retrieval_config(
                     "fusion_ms": search_res.timings_ms["fusion_ms"],
                     "rerank_ms": search_res.timings_ms["rerank_ms"],
                     "total_ms": search_res.timings_ms["total_ms"],
+                    "cpu_ms": search_res.timings_ms.get("cpu_ms", 0.0),
                 }
             )
 
@@ -340,6 +375,10 @@ def evaluate_retrieval_config(
             }
 
     latency_summary = summarize_latencies(answerable_timings)
+    file_sizes = dict(loaded.manifest.get("file_sizes_bytes", {}))
+    index_bytes = int(file_sizes.get("total_bytes", 0))
+    if index_bytes <= 0 and explicit_dir.exists():
+        index_bytes = sum(p.stat().st_size for p in explicit_dir.rglob("*") if p.is_file())
     return ConfigEvalResult(
         stage=stage,
         split_name=split_name,
@@ -352,6 +391,7 @@ def evaluate_retrieval_config(
         chunk_config=dict(loaded.manifest.get("chunking_config", {})),
         index_throughput=dict(loaded.manifest.get("throughput", {})),
         answerable_metrics=answerable_metrics,
+        index_bytes=index_bytes,
         metric_summaries=metric_summaries,
         latency_summary=latency_summary,
         per_query_rows=per_query_rows,
@@ -513,41 +553,214 @@ def log_result_to_mlflow(
 
 
 def _compute_bm25_comparisons(results: Sequence[ConfigEvalResult]) -> list[dict[str, Any]]:
-    by_chunker: dict[tuple[str, str], dict[str, ConfigEvalResult]] = {}
+    by_group: dict[tuple[str, str, str, str, int, int], dict[str, ConfigEvalResult]] = {}
     for res in results:
-        if res.config.mode == "bm25":
-            key = (res.config.chunker, res.config.embedding_model)
-            by_chunker.setdefault(key, {})[res.config.bm25_backend] = res
+        if res.config.mode in {"bm25", "hybrid"}:
+            key = (
+                res.config.chunker,
+                res.config.embedding_model,
+                res.config.mode,
+                res.config.reranker or "none",
+                res.config.rerank_pool_k if "rerank" in res.config.mode else -1,
+                res.config.per_doc_cap if res.config.per_doc_cap is not None else -1,
+            )
+            by_group.setdefault(key, {})[res.config.bm25_backend] = res
 
     comparisons: list[dict[str, Any]] = []
-    for (chunker, _), pair_map in sorted(by_chunker.items()):
+    for (chunker, _emb, mode, _rr, _pool, _cap), pair_map in sorted(by_group.items()):
         if "rank_bm25" in pair_map and "bm25s" in pair_map:
             r_old = pair_map["rank_bm25"]
             r_new = pair_map["bm25s"]
             agreement = compute_rank_agreement(
                 r_old.bm25_rankings, r_new.bm25_rankings, top_k=r_old.config.top_k
             )
+            lat_key = "bm25" if mode == "bm25" else "total"
             comparisons.append(
                 {
                     "chunker": chunker,
-                    "rank_bm25_p50_ms": r_old.latency_summary["bm25"]["p50_ms"],
-                    "rank_bm25_p95_ms": r_old.latency_summary["bm25"]["p95_ms"],
-                    "bm25s_p50_ms": r_new.latency_summary["bm25"]["p50_ms"],
-                    "bm25s_p95_ms": r_new.latency_summary["bm25"]["p95_ms"],
+                    "mode": mode,
+                    "rank_bm25_p50_ms": r_old.latency_summary[lat_key]["p50_ms"],
+                    "rank_bm25_p95_ms": r_old.latency_summary[lat_key]["p95_ms"],
+                    "bm25s_p50_ms": r_new.latency_summary[lat_key]["p50_ms"],
+                    "bm25s_p95_ms": r_new.latency_summary[lat_key]["p95_ms"],
                     **agreement,
                 }
             )
     return comparisons
 
 
-def _select_winner(results: Sequence[ConfigEvalResult]) -> ConfigEvalResult:
-    return max(
+def _compute_rerank_pool_costs(results: Sequence[ConfigEvalResult]) -> list[dict[str, Any]]:
+    """Measure extra total/rerank latency per rerank_pool_k against non-reranked counterpart."""
+    baselines: dict[tuple[str, str, str, int | None, str], ConfigEvalResult] = {}
+    for res in results:
+        if res.config.mode in {"dense", "hybrid"}:
+            key = (
+                res.config.chunker,
+                res.config.embedding_model,
+                res.config.mode,
+                res.config.per_doc_cap,
+                res.config.bm25_backend,
+            )
+            baselines[key] = res
+
+    rows: list[dict[str, Any]] = []
+    for res in results:
+        if res.config.mode not in {"dense+rerank", "hybrid+rerank"}:
+            continue
+        base_mode = res.config.mode.replace("+rerank", "")
+        key = (
+            res.config.chunker,
+            res.config.embedding_model,
+            base_mode,
+            res.config.per_doc_cap,
+            res.config.bm25_backend,
+        )
+        base_res = baselines.get(key)
+        rr_p50 = res.latency_summary["rerank"]["p50_ms"]
+        rr_p95 = res.latency_summary["rerank"]["p95_ms"]
+        tot_p50 = res.latency_summary["total"]["p50_ms"]
+        tot_p95 = res.latency_summary["total"]["p95_ms"]
+        extra_p50 = (
+            round(tot_p50 - base_res.latency_summary["total"]["p50_ms"], 3)
+            if base_res is not None
+            else rr_p50
+        )
+        extra_p95 = (
+            round(tot_p95 - base_res.latency_summary["total"]["p95_ms"], 3)
+            if base_res is not None
+            else rr_p95
+        )
+        rows.append(
+            {
+                "config_id": res.config.config_id,
+                "base_mode": base_mode,
+                "reranker": res.config.reranker or "none",
+                "rerank_pool_k": res.config.rerank_pool_k,
+                "rerank_p50_ms": rr_p50,
+                "rerank_p95_ms": rr_p95,
+                "extra_total_p50_ms": extra_p50,
+                "extra_total_p95_ms": extra_p95,
+                "total_p95_ms": tot_p95,
+            }
+        )
+    return sorted(
+        rows, key=lambda r: (str(r["base_mode"]), str(r["reranker"]), int(r["rerank_pool_k"]))
+    )
+
+
+def select_stage_winner(
+    results: Sequence[ConfigEvalResult],
+    *,
+    bootstrap_resamples: int = 1000,
+    seed: int = 42,
+) -> StageSelectionTrace:
+    """Apply Step 4b noise-aware selection rule across evaluated stage results."""
+    if not results:
+        raise ValueError("Cannot select stage winner from empty results")
+
+    best_mrr_res = max(
         results,
         key=lambda r: (
             r.metric_summaries["span_mrr"]["mean"],
             -r.latency_summary["total"]["p95_ms"],
+            -r.index_bytes,
         ),
     )
+    ordered_ids = sorted(best_mrr_res.answerable_metrics.keys())
+    best_vals = _metric_array(best_mrr_res.answerable_metrics, ordered_ids, "span_mrr")
+
+    within_noise_ids: list[str] = []
+    within_noise_results: list[ConfigEvalResult] = []
+    trace_rows: list[dict[str, Any]] = []
+
+    for res in results:
+        if res.config.config_id == best_mrr_res.config.config_id:
+            d_mean, d_lo, d_hi = 0.0, 0.0, 0.0
+            is_within = True
+        else:
+            cand_vals = _metric_array(res.answerable_metrics, ordered_ids, "span_mrr")
+            d_mean, d_lo, d_hi = paired_bootstrap_difference(
+                cand_vals,
+                best_vals,
+                n_resamples=bootstrap_resamples,
+                seed=seed,
+            )
+            is_within = bool(d_lo <= 0.0 <= d_hi)
+
+        res.paired_diffs_vs_best = {
+            "span_mrr": {
+                "diff_mean": round(d_mean, 4),
+                "ci_low": round(d_lo, 4),
+                "ci_high": round(d_hi, 4),
+            }
+        }
+        if is_within:
+            within_noise_ids.append(res.config.config_id)
+            within_noise_results.append(res)
+
+        trace_rows.append(
+            {
+                "config_id": res.config.config_id,
+                "span_mrr": res.metric_summaries["span_mrr"]["mean"],
+                "diff_vs_best": round(d_mean, 4),
+                "ci_low": round(d_lo, 4),
+                "ci_high": round(d_hi, 4),
+                "within_noise": is_within,
+                "total_p95_ms": res.latency_summary["total"]["p95_ms"],
+                "cpu_p95_ms": res.latency_summary.get("cpu", {}).get("p95_ms", 0.0),
+                "index_bytes": res.index_bytes,
+                "selected": False,
+            }
+        )
+
+    ranked_within = sorted(
+        within_noise_results,
+        key=lambda r: (
+            r.latency_summary["total"]["p95_ms"],
+            r.index_bytes,
+            -r.metric_summaries["span_mrr"]["mean"],
+            r.config.config_id,
+        ),
+    )
+    winner = ranked_within[0]
+    if len(ranked_within) >= 2:
+        runner_up = ranked_within[1]
+    else:
+        others = [r for r in results if r.config.config_id != winner.config.config_id]
+        if others:
+            runner_up = sorted(
+                others,
+                key=lambda r: (
+                    -r.metric_summaries["span_mrr"]["mean"],
+                    r.latency_summary["total"]["p95_ms"],
+                    r.index_bytes,
+                    r.config.config_id,
+                ),
+            )[0]
+        else:
+            runner_up = winner
+
+    for row in trace_rows:
+        if row["config_id"] == winner.config.config_id:
+            row["selected"] = True
+
+    rule = (
+        "Among configs whose paired-bootstrap 95% CI for (config - stage_best_span_mrr) "
+        "includes 0, pick lowest total p95 latency, then smallest index bytes."
+    )
+    return StageSelectionTrace(
+        rule=rule,
+        best_mrr_config_id=best_mrr_res.config.config_id,
+        within_noise_config_ids=within_noise_ids,
+        winner_config_id=winner.config.config_id,
+        runner_up_config_id=runner_up.config.config_id,
+        rows=trace_rows,
+    )
+
+
+def _select_winner(results: Sequence[ConfigEvalResult]) -> ConfigEvalResult:
+    trace = select_stage_winner(results)
+    return next(r for r in results if r.config.config_id == trace.winner_config_id)
 
 
 def _fmt_ci(stats: dict[str, float]) -> str:
@@ -566,14 +779,18 @@ def write_stage_reports(
     baseline_config_id: str,
     results: Sequence[ConfigEvalResult],
     out_dir: Path = Path("docs/results"),
+    selection_trace: StageSelectionTrace | None = None,
+    paraphrased_results: Sequence[ConfigEvalResult] | None = None,
 ) -> tuple[Path, Path]:
     """Write docs/results/<stage>.md and merge into docs/results/results.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     md_path = out_dir / f"{stage}.md"
     json_path = out_dir / "results.json"
 
-    winner = _select_winner(results)
+    trace = selection_trace or select_stage_winner(results)
+    winner = next(r for r in results if r.config.config_id == trace.winner_config_id)
     bm25_comps = _compute_bm25_comparisons(results)
+    rerank_costs = _compute_rerank_pool_costs(results)
     sample_res = results[0]
 
     lines: list[str] = [f"# Retrieval Evaluation Results — Stage `{stage}` (`{split_name}`)\n"]
@@ -586,6 +803,9 @@ def write_stage_reports(
     non_ans_count = len(sample_res.per_query_rows) - len(sample_res.answerable_metrics)
     winner_mrr = winner.metric_summaries["span_mrr"]["mean"]
     winner_p95 = winner.latency_summary["total"]["p95_ms"]
+    winner_cpu_p50 = winner.latency_summary.get("cpu", {}).get("p50_ms", 0.0)
+    winner_cpu_p95 = winner.latency_summary.get("cpu", {}).get("p95_ms", 0.0)
+    est_qps = (1000.0 / winner_cpu_p50) if winner_cpu_p50 > 0 else 0.0
     lines.extend(
         [
             f"- **Generated:** {datetime.now(tz=UTC).isoformat(timespec='seconds')}",
@@ -594,19 +814,26 @@ def write_stage_reports(
             f"- **Baseline Config:** `{baseline_config_id}`",
             f"- **Answerable Queries:** `{len(sample_res.answerable_metrics)}` | "
             f"**Non-Answerable/Advice Queries:** `{non_ans_count}`",
-            f"- **Stage Selection (Span MRR, tie-break lower p95 total latency):** "
-            f"`{winner.config.config_id}` (Span MRR={winner_mrr:.4f}, "
-            f"p95 total={winner_p95:.2f} ms)\n",
+            f"- **Selection Rule:** {trace.rule}",
+            f"- **Peak Span MRR Config:** `{trace.best_mrr_config_id}`",
+            f"- **Configs Within Noise (95% CI includes 0):** "
+            f"{', '.join(f'`{cid}`' for cid in trace.within_noise_config_ids)}",
+            f"- **Selected Winner:** `{winner.config.config_id}` "
+            f"(Span MRR={winner_mrr:.4f}, p95 total={winner_p95:.2f} ms, "
+            f"index={winner.index_bytes / (1024 * 1024):.2f} MiB) | "
+            f"**Runner-up:** `{trace.runner_up_config_id}`\n",
             "## Retrieval Quality Metrics (95% Bootstrap CIs, 1000 resamples)\n",
-            "| Config ID | Chunker | Mode | Cap | BM25 | Span Hit@1 | Span Hit@5 | Span Hit@10 | "
-            "Doc Hit@10 | Span MRR [95% CI] | Paired Diff Span MRR | nDCG@10 | "
-            "Multi All-Docs@10 | MLflow Run |",
-            "|---|---|---|---:|---|---|---|---|---|---|---|---|---|---|",
+            "| Config ID | Chunker | Mode | Reranker | Pool K | Cap | BM25 | "
+            "Span Hit@1 | Span Hit@5 | Span Hit@10 | Doc Hit@10 | Span MRR [95% CI] | "
+            "Paired Diff Span MRR | nDCG@10 | Multi All-Docs@10 | MLflow Run |",
+            "|---|---|---|---|---:|---:|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
     for res in results:
         cap_str = "none" if res.config.per_doc_cap is None else str(res.config.per_doc_cap)
+        rr_str = res.config.reranker or "none"
+        pool_str = str(res.config.rerank_pool_k) if "rerank" in res.config.mode else "-"
         ms = res.metric_summaries
         pd = res.paired_diffs
         multi_all = (
@@ -615,7 +842,7 @@ def write_stage_reports(
         run_short = (res.mlflow_run_id or "none")[:8]
         lines.append(
             f"| `{res.config.config_id}` | `{res.config.chunker}` | `{res.config.mode}` | "
-            f"{cap_str} | `{res.config.bm25_backend}` | "
+            f"`{rr_str}` | {pool_str} | {cap_str} | `{res.config.bm25_backend}` | "
             f"{ms['span_hit_at_1']['mean']:.3f} | {ms['span_hit_at_5']['mean']:.3f} | "
             f"{ms['span_hit_at_10']['mean']:.3f} | {ms['doc_hit_at_10']['mean']:.3f} | "
             f"{_fmt_ci(ms['span_mrr'])} | {_fmt_diff(pd['span_mrr'])} | "
@@ -624,14 +851,36 @@ def write_stage_reports(
 
     lines.extend(
         [
+            "\n## Noise-Aware Selection Trace\n",
+            "| Config ID | Span MRR | Diff vs Stage Best [95% CI] | Within Noise | "
+            "Total p95 (ms) | Index Size (MiB) | Pick |",
+            "|---|---:|---|---|---:|---:|---|",
+        ]
+    )
+    for row in trace.rows:
+        pick = (
+            "**WINNER**"
+            if row["selected"]
+            else ("runner-up" if row["config_id"] == trace.runner_up_config_id else "-")
+        )
+        lines.append(
+            f"| `{row['config_id']}` | {row['span_mrr']:.4f} | "
+            f"{row['diff_vs_best']:+.4f} [{row['ci_low']:+.4f}, {row['ci_high']:+.4f}] | "
+            f"{'yes' if row['within_noise'] else 'no'} | "
+            f"{row['total_p95_ms']:.2f} | {row['index_bytes'] / (1024 * 1024):.2f} | {pick} |"
+        )
+
+    lines.extend(
+        [
             "\n## Per-Stage Warm Latency (ms, p50 / p95)\n",
             "| Config ID | Embed p50 / p95 | Dense p50 / p95 | BM25 p50 / p95 | "
-            "Fusion p50 / p95 | Rerank p50 / p95 | Total p50 / p95 |",
-            "|---|---|---|---|---|---|---|",
+            "Fusion p50 / p95 | Rerank p50 / p95 | Total p50 / p95 | CPU p50 / p95 |",
+            "|---|---|---|---|---|---|---|---|",
         ]
     )
     for res in results:
         lt = res.latency_summary
+        cpu_stat = lt.get("cpu", {"p50_ms": 0.0, "p95_ms": 0.0})
         lines.append(
             f"| `{res.config.config_id}` | "
             f"{lt['embed']['p50_ms']:.2f} / {lt['embed']['p95_ms']:.2f} | "
@@ -639,25 +888,73 @@ def write_stage_reports(
             f"{lt['bm25']['p50_ms']:.2f} / {lt['bm25']['p95_ms']:.2f} | "
             f"{lt['fusion']['p50_ms']:.2f} / {lt['fusion']['p95_ms']:.2f} | "
             f"{lt['rerank']['p50_ms']:.2f} / {lt['rerank']['p95_ms']:.2f} | "
-            f"{lt['total']['p50_ms']:.2f} / {lt['total']['p95_ms']:.2f} |"
+            f"{lt['total']['p50_ms']:.2f} / {lt['total']['p95_ms']:.2f} | "
+            f"{cpu_stat['p50_ms']:.2f} / {cpu_stat['p95_ms']:.2f} |"
         )
+    lines.append(
+        f"\n- **Per-query CPU estimate (`{winner.config.config_id}`):** "
+        f"p50={winner_cpu_p50:.2f} ms, p95={winner_cpu_p95:.2f} ms CPU-time/query "
+        f"(~{est_qps:.1f} single-vCPU queries/s at p50)."
+    )
+
+    if rerank_costs:
+        lines.extend(
+            [
+                "\n## Reranking Latency Cost by `rerank_pool_k`\n",
+                "| Config ID | Base Mode | Reranker | Pool K | Rerank p50 / p95 (ms) | "
+                "Extra Total vs Base p50 / p95 (ms) | Total p95 (ms) |",
+                "|---|---|---|---:|---|---|---:|",
+            ]
+        )
+        for rc in rerank_costs:
+            lines.append(
+                f"| `{rc['config_id']}` | `{rc['base_mode']}` | `{rc['reranker']}` | "
+                f"{rc['rerank_pool_k']} | {rc['rerank_p50_ms']:.2f} / {rc['rerank_p95_ms']:.2f} | "
+                f"{rc['extra_total_p50_ms']:+.2f} / {rc['extra_total_p95_ms']:+.2f} | "
+                f"{rc['total_p95_ms']:.2f} |"
+            )
 
     if bm25_comps:
         lines.extend(
             [
                 "\n## BM25 Backend Comparison (`rank_bm25` vs `bm25s`)\n",
-                "| Chunker | `rank_bm25` p50 / p95 (ms) | `bm25s` p50 / p95 (ms) | "
+                "| Chunker | Mode | `rank_bm25` p50 / p95 (ms) | `bm25s` p50 / p95 (ms) | "
                 "Overlap@10 | Jaccard@10 | Top-1 Exact | Spearman (shared) |",
-                "|---|---|---|---|---|---|---|",
+                "|---|---|---|---|---|---|---|---|",
             ]
         )
         for comp in bm25_comps:
             lines.append(
-                f"| `{comp['chunker']}` | "
+                f"| `{comp['chunker']}` | `{comp['mode']}` | "
                 f"{comp['rank_bm25_p50_ms']:.2f} / {comp['rank_bm25_p95_ms']:.2f} | "
                 f"{comp['bm25s_p50_ms']:.2f} / {comp['bm25s_p95_ms']:.2f} | "
                 f"{comp['mean_overlap_at_k']:.3f} | {comp['mean_jaccard_at_k']:.3f} | "
                 f"{comp['top1_exact_match']:.3f} | {comp['mean_spearman_shared']:.3f} |"
+            )
+
+    if paraphrased_results:
+        para_by_id = {p.config.config_id: p for p in paraphrased_results}
+        lines.extend(
+            [
+                "\n## Original vs Paraphrased Robustness\n",
+                "| Config ID | Orig Span Hit@10 | Para Span Hit@10 | "
+                "Orig Span MRR [95% CI] | Para Span MRR [95% CI] | Delta MRR | Para nDCG@10 |",
+                "|---|---:|---:|---|---|---:|---:|",
+            ]
+        )
+        for res in results:
+            p_res = para_by_id.get(res.config.config_id)
+            if p_res is None:
+                continue
+            orig_mrr = res.metric_summaries["span_mrr"]
+            para_mrr = p_res.metric_summaries["span_mrr"]
+            delta_mrr = para_mrr["mean"] - orig_mrr["mean"]
+            lines.append(
+                f"| `{res.config.config_id}` | "
+                f"{res.metric_summaries['span_hit_at_10']['mean']:.3f} | "
+                f"{p_res.metric_summaries['span_hit_at_10']['mean']:.3f} | "
+                f"{_fmt_ci(orig_mrr)} | {_fmt_ci(para_mrr)} | {delta_mrr:+.4f} | "
+                f"{p_res.metric_summaries['ndcg_at_10']['mean']:.3f} |"
             )
 
     if any(r.non_answerable_cosines for r in results):
@@ -693,11 +990,21 @@ def write_stage_reports(
         "eval_file_sha256": sample_res.eval_file_sha256,
         "baseline_config_id": baseline_config_id,
         "winner_config_id": winner.config.config_id,
+        "selection_trace": {
+            "rule": trace.rule,
+            "best_mrr_config_id": trace.best_mrr_config_id,
+            "within_noise_config_ids": trace.within_noise_config_ids,
+            "winner_config_id": trace.winner_config_id,
+            "runner_up_config_id": trace.runner_up_config_id,
+            "rows": trace.rows,
+        },
+        "rerank_pool_costs": rerank_costs,
         "bm25_comparisons": bm25_comps,
         "runs": [
             {
                 "config_id": res.config.config_id,
                 "mlflow_run_id": res.mlflow_run_id,
+                "index_bytes": res.index_bytes,
                 "config": res.config.model_dump(),
                 "chunk_config": res.chunk_config,
                 "index_throughput": res.index_throughput,
@@ -705,9 +1012,20 @@ def write_stage_reports(
                 "non_answerable_count": len(res.per_query_rows) - len(res.answerable_metrics),
                 "metrics": res.metric_summaries,
                 "paired_diffs_vs_baseline": res.paired_diffs,
+                "paired_diffs_vs_best": res.paired_diffs_vs_best,
                 "latencies_ms": res.latency_summary,
             }
             for res in results
+        ],
+        "paraphrased_runs": [
+            {
+                "config_id": p_res.config.config_id,
+                "mlflow_run_id": p_res.mlflow_run_id,
+                "eval_file_sha256": p_res.eval_file_sha256,
+                "metrics": p_res.metric_summaries,
+                "latencies_ms": p_res.latency_summary,
+            }
+            for p_res in (paraphrased_results or [])
         ],
     }
     final_payload = {"stages": stages_payload}

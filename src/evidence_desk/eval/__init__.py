@@ -4,11 +4,14 @@ from evidence_desk.eval.experiments import (
     ConfigEvalResult,
     ExperimentSuiteConfig,
     RetrievalVariantConfig,
+    StageSelectionTrace,
     attach_paired_differences,
     evaluate_retrieval_config,
+    format_config_id,
     load_experiment_suite,
     log_result_to_mlflow,
     run_experiment_suite,
+    select_stage_winner,
     write_stage_reports,
 )
 from evidence_desk.eval.generate import (
@@ -36,6 +39,7 @@ from evidence_desk.eval.models import (
     all_gold_spans,
     is_chunk_span_hit,
 )
+from evidence_desk.eval.paraphrase import ParaphraseSummary, generate_paraphrase_set
 from evidence_desk.eval.pooling import PoolSummary, pool_eval_evidence
 from evidence_desk.eval.retrieval_metrics import (
     AnswerableQueryMetrics,
@@ -61,6 +65,11 @@ from evidence_desk.eval.sampling import (
     verify_quote_in_canonical,
 )
 from evidence_desk.eval.smoke import export_smoke_eval_set, load_eval_examples
+from evidence_desk.eval.stages import (
+    StagedRunSummary,
+    run_final_test_pipeline,
+    run_staged_pipeline,
+)
 
 __all__ = [
     "CANDIDATE_TARGETS",
@@ -79,11 +88,14 @@ __all__ = [
     "GenerationSummary",
     "GoldSpan",
     "JudgeVoteRecord",
+    "ParaphraseSummary",
     "PoolSummary",
     "QuestionType",
     "RetrievalVariantConfig",
     "ReviewExportSummary",
     "SampledPassage",
+    "StageSelectionTrace",
+    "StagedRunSummary",
     "UnanswerableSubtype",
     "UpgradeSummary",
     "all_gold_spans",
@@ -95,7 +107,9 @@ __all__ = [
     "export_review_csv",
     "export_smoke_eval_set",
     "finalize_eval_set",
+    "format_config_id",
     "generate_eval_candidates",
+    "generate_paraphrase_set",
     "has_banned_deictic_phrase",
     "is_chunk_span_hit",
     "load_candidates",
@@ -106,8 +120,11 @@ __all__ = [
     "paired_bootstrap_difference",
     "pool_eval_evidence",
     "run_experiment_suite",
+    "run_final_test_pipeline",
+    "run_staged_pipeline",
     "sample_stratified_passages",
     "select_multi_doc_pairs",
+    "select_stage_winner",
     "span_overlaps_chunk",
     "span_relevance_grade",
     "summarize_latencies",

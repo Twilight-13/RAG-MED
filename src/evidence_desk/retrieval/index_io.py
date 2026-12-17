@@ -386,6 +386,7 @@ class LoadedSearchIndex:
     ) -> SearchResult:
         """Run one uncached search over warm loaded index components."""
         query_start = time.perf_counter()
+        cpu_start = time.process_time()
         uses_dense = mode in {"dense", "hybrid", "dense+rerank", "hybrid+rerank"}
         uses_bm25 = mode in {"bm25", "hybrid", "hybrid+rerank"}
         uses_rerank = mode in {"dense+rerank", "hybrid+rerank"}
@@ -462,6 +463,7 @@ class LoadedSearchIndex:
             final_pairs = apply_per_doc_cap(pool_pairs, self.chunks, per_doc_cap, top_k)
 
         query_total_ms = (time.perf_counter() - query_start) * 1000.0
+        cpu_ms = (time.process_time() - cpu_start) * 1000.0
         total_ms = query_total_ms + (self.load_ms if include_load_in_total else 0.0)
 
         # Compute dense top-1 telemetry separately on pure BM25 runs if requested
@@ -488,6 +490,7 @@ class LoadedSearchIndex:
             "fusion_ms": round(fusion_ms, 2),
             "rerank_ms": round(rerank_ms, 2),
             "total_ms": round(total_ms, 2),
+            "cpu_ms": round(cpu_ms, 2),
         }
         return SearchResult(
             query=query,

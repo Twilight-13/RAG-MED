@@ -13,10 +13,13 @@ from evidence_desk.eval import (
     export_smoke_eval_set,
     finalize_eval_set,
     generate_eval_candidates,
+    generate_paraphrase_set,
     load_experiment_suite,
     merge_export_review_csv,
     pool_eval_evidence,
     run_experiment_suite,
+    run_final_test_pipeline,
+    run_staged_pipeline,
     upgrade_eval_candidates,
 )
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
@@ -240,6 +243,58 @@ def build_parser() -> argparse.ArgumentParser:
     ev_ret.add_argument("--bootstrap-resamples", type=int, default=1000)
     ev_ret.add_argument("--seed", type=int, default=42)
     ev_ret.add_argument("--smoke", action="store_true")
+
+    rs_cmd = subparsers.add_parser(
+        "run-stages",
+        help="Run staged retrieval evaluation (Stage A -> Pre-B -> B -> C).",
+    )
+    rs_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    rs_cmd.add_argument("--eval-file", type=Path, default=None)
+    rs_cmd.add_argument("--chunking-configs-dir", type=Path, default=Path("configs/chunking"))
+    rs_cmd.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
+    rs_cmd.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
+    rs_cmd.add_argument("--out-dir", type=Path, default=Path("docs/results"))
+    rs_cmd.add_argument(
+        "--selected-yaml",
+        type=Path,
+        default=Path("configs/experiments/selected.yaml"),
+    )
+    rs_cmd.add_argument("--smoke", action="store_true")
+    rs_cmd.add_argument("--include-base", action="store_true")
+    rs_cmd.add_argument("--bootstrap-resamples", type=int, default=1000)
+    rs_cmd.add_argument("--seed", type=int, default=42)
+
+    ft_cmd = subparsers.add_parser(
+        "run-final-test",
+        help="Run held-out final test ONCE for baseline, selected winner, and runner-up.",
+    )
+    ft_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ft_cmd.add_argument(
+        "--selected-yaml",
+        type=Path,
+        default=Path("configs/experiments/selected.yaml"),
+    )
+    ft_cmd.add_argument("--eval-file", type=Path, default=None)
+    ft_cmd.add_argument("--paraphrased-file", type=Path, default=None)
+    ft_cmd.add_argument("--lock-file", type=Path, default=None)
+    ft_cmd.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
+    ft_cmd.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
+    ft_cmd.add_argument("--out-dir", type=Path, default=Path("docs/results"))
+    ft_cmd.add_argument("--smoke", action="store_true")
+    ft_cmd.add_argument("--force", action="store_true")
+    ft_cmd.add_argument("--bootstrap-resamples", type=int, default=1000)
+    ft_cmd.add_argument("--seed", type=int, default=42)
+
+    para_cmd = subparsers.add_parser(
+        "eval-paraphrase",
+        help="Generate and verify paraphrased evaluation sets (Gemini rewrite + Groq Qwen check).",
+    )
+    para_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    para_cmd.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+    para_cmd.add_argument("--split", choices=["all", "dev", "test"], default="all")
+    para_cmd.add_argument("--eval-file", type=Path, default=None)
+    para_cmd.add_argument("--out", type=Path, default=None)
+    para_cmd.add_argument("--bypass-cache", action="store_true")
 
     ml_ui = subparsers.add_parser(
         "mlflow-ui",
@@ -584,6 +639,136 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"span_hit@10={res.metric_summaries['span_hit_at_10']['mean']:.4f} "
                 f"p95_ms={p95:.2f} mlflow_run={res.mlflow_run_id}"
             )
+        return 0
+
+    if args.command == "run-stages":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            summary = run_staged_pipeline(
+                eval_file_path=args.eval_file,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                documents_path=corpus_cfg.documents_path,
+                chunking_configs_dir=args.chunking_configs_dir,
+                index_base_dir=args.index_base_dir,
+                mlruns_dir=args.mlruns_dir,
+                out_results_dir=args.out_dir,
+                selected_yaml_path=args.selected_yaml,
+                is_smoke=args.smoke,
+                include_base=args.include_base,
+                bootstrap_resamples=args.bootstrap_resamples,
+                seed=args.seed,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        banner = "SMOKE - harness check only" if summary.is_smoke else "REAL EVAL (dev)"
+        print(f"[run_id={run_id}] Staged pipeline completed [{banner}]")
+        print(f"Selected config saved to {summary.selected_yaml_path}:")
+        print(f"  baseline : {summary.baseline_config.config_id}")
+        print(f"  selected : {summary.selected_config.config_id}")
+        print(f"  runner_up: {summary.runner_up_config.config_id}")
+        for st_name, trace in summary.stage_traces.items():
+            print(f"\n[{st_name}] Selection Rule: {trace.rule}")
+            print(f"  Peak Span-MRR : {trace.best_mrr_config_id}")
+            print(f"  Within Noise  : {', '.join(trace.within_noise_config_ids)}")
+            print(
+                f"  Selected Pick : {trace.winner_config_id} "
+                f"(runner-up: {trace.runner_up_config_id})"
+            )
+            for row in trace.rows:
+                mark = "*" if row["selected"] else " "
+                mib = row["index_bytes"] / (1024 * 1024)
+                print(
+                    f"  {mark} {row['config_id']}: mrr={row['span_mrr']:.4f} "
+                    f"diff={row['diff_vs_best']:+.4f} "
+                    f"[{row['ci_low']:+.4f}, {row['ci_high']:+.4f}] "
+                    f"noise={row['within_noise']} p95={row['total_p95_ms']:.2f}ms "
+                    f"size={mib:.2f}MiB"
+                )
+        return 0
+
+    if args.command == "run-final-test":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            lock_info = run_final_test_pipeline(
+                selected_yaml_path=args.selected_yaml,
+                eval_file_path=args.eval_file,
+                paraphrased_file_path=args.paraphrased_file,
+                lock_file_path=args.lock_file,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                documents_path=corpus_cfg.documents_path,
+                index_base_dir=args.index_base_dir,
+                mlruns_dir=args.mlruns_dir,
+                out_results_dir=args.out_dir,
+                is_smoke=args.smoke,
+                force=args.force,
+                bootstrap_resamples=args.bootstrap_resamples,
+                seed=args.seed,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        banner = "SMOKE - harness check only" if lock_info["smoke_only"] else "HELD-OUT TEST"
+        print(
+            f"[run_id={run_id}] Final test completed [{banner}] | "
+            f"winner={lock_info['winner_config_id']} eval_sha256={lock_info['eval_file_sha256']}"
+        )
+        return 0
+
+    if args.command == "eval-paraphrase":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        settings = Settings()
+        run_id = configure_logging(level=settings.log_level, log_format=settings.log_format)
+        llm_cfg = load_llm_config(args.llm_config)
+        if args.eval_file is not None:
+            pairs = [
+                (
+                    args.eval_file,
+                    args.out
+                    or args.eval_file.with_name(f"{args.eval_file.stem}_paraphrased.jsonl"),
+                )
+            ]
+        elif args.split == "all":
+            pairs = [
+                (Path("eval/dev.jsonl"), Path("eval/dev_paraphrased.jsonl")),
+                (Path("eval/test.jsonl"), Path("eval/test_paraphrased.jsonl")),
+            ]
+        elif args.split == "dev":
+            pairs = [(Path("eval/dev.jsonl"), args.out or Path("eval/dev_paraphrased.jsonl"))]
+        else:
+            pairs = [(Path("eval/test.jsonl"), args.out or Path("eval/test_paraphrased.jsonl"))]
+
+        with LLMClient(llm_cfg) as llm_client:
+            for src_path, dst_path in pairs:
+                try:
+                    p_summary = generate_paraphrase_set(
+                        eval_file_path=src_path,
+                        out_path=dst_path,
+                        corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                        documents_path=corpus_cfg.documents_path,
+                        llm_client=llm_client,
+                        bypass_cache=args.bypass_cache,
+                    )
+                except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                    print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+                    return 2
+                print(
+                    f"[run_id={run_id}] Paraphrased {p_summary.input_path} -> "
+                    f"{p_summary.output_path} | total={p_summary.total_rows} "
+                    f"answerable={p_summary.answerable_rows} "
+                    f"verified={p_summary.paraphrased_verified} "
+                    f"fallback_original={p_summary.fallback_kept_original} "
+                    f"stopped_due_to_budget={p_summary.stopped_due_to_budget}"
+                )
+                if p_summary.stopped_due_to_budget:
+                    print(f"  stop_reason={p_summary.stop_reason}")
+                    break
         return 0
 
     if args.command == "mlflow-ui":

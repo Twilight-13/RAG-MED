@@ -9,12 +9,12 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 - All indexed medical papers are verified directly from each article's JATS XML `<permissions>` block to carry **CC BY** or **CC0** licenses only (NC, ND, SA, and unclear licenses are skipped).
 - **Attribution requirement:** Every retrieved evidence snippet and generated answer must display the paper's **author (`First Author et al.`), title, journal, year, and license (type + URL)** alongside the article URL.
 
-## Current Scope (Steps 1–4: Ingestion, Retrieval, Eval Prep & Retrieval Experiments)
+## Current Scope (Steps 1–4b: Ingestion, Retrieval, Eval Prep & Staged Experiments)
 
 - **Step 1 (Ingestion & Reporting):** Official-API PMC Open Access JATS XML retrieval via NCBI E-Utilities (`ESearch`, `ESummary`, `EFetch`), strict XML-level license verification, citation/boilerplate/figure/table removal, deterministic `canonical_text`, and corpus reporting ([docs/data_sources.md](docs/data_sources.md), [docs/corpus_report.md](docs/corpus_report.md)).
 - **Step 2 (Chunking & Retrieval Baseline):** Parameterised chunkers (`fixed`, `section`) under `configs/chunking/`, CPU ONNX embeddings via `fastembed` (`BAAI/bge-small-en-v1.5`), exact NumPy cosine similarity index, `rank-bm25` lexical index, and Reciprocal Rank Fusion (`k=60`) hybrid search.
 - **Step 3 (Corpus Freeze, LLM Layer & Eval Candidates):** Frozen 400-document corpus (`data/medical/corpus_manifest.json` + `assert_corpus_matches()`), OpenAI-compatible `httpx` LLM layer for Gemini AI Studio and Groq, and stratified evaluation candidate generation + human review workflow ([docs/llm_providers.md](docs/llm_providers.md), [docs/eval_protocol.md](docs/eval_protocol.md)).
-- **Step 4 (Retrieval Evaluation Harness & Experiments):** Retrieval-only evaluation harness (`hit@{1,3,5,10}` span/doc, MRR, graded nDCG@10, `multi_doc` recall@10, bootstrap 95% CIs + paired diffs, warm-model stage latencies), `fastembed` `TextCrossEncoder` reranking, `bm25s` lexical backend, `per_doc_cap`, local MLflow tracking (`mlruns/`), and static reports under [docs/results/](docs/results/) ([docs/experiments.md](docs/experiments.md)).
+- **Step 4 & 4b (Automated Retrieval Experiments & Paraphrase Robustness):** Retrieval-only evaluation harness (`hit@{1,3,5,10}` span/doc, MRR, graded nDCG@10, `multi_doc` recall@10, bootstrap 95% CIs + paired diffs, warm-model stage latencies + CPU time estimate), `fastembed` `TextCrossEncoder` reranking, Robertson-matched `bm25s` lexical backend, `per_doc_cap`, automated staged selection (`make run-stages`, `make run-final-test` with hash lock), paraphrase robustness generation (`make eval-paraphrase`), local MLflow tracking (`mlruns/`), and static reports under [docs/results/](docs/results/) ([docs/experiments.md](docs/experiments.md)).
 
 ## How Retrieval Works
 
@@ -27,9 +27,9 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
    - `BAAI/bge-base-en-v1.5` (768 dims, 512 context; higher capacity in the same family).
    - `nomic-ai/nomic-embed-text-v1.5` (768 dims, 8192 context; uses `search_query: ` / `search_document: ` prefixes, enabling larger chunk sizes).
 3. **Exact NumPy vector index (no FAISS yet):** Dense vectors are stored as L2-normalized `float32` arrays (`embeddings.npy`). At our corpus scale (up to 400 articles, tens of thousands of chunks), exact NumPy dot-product search executes in a few milliseconds with zero approximation error and avoids extra native C++ dependency issues on Windows/CI. `float16` quantization or ANN indexes (e.g., FAISS/HNSW) are deferred to scaling experiments.
-4. **Lexical BM25 & Hybrid RRF:** Supports both `BM25Okapi` (`rank-bm25`) and eager sparse `bm25s` (`method="lucene"`), sharing lowercase alphanumeric tokenization (`[a-z0-9]+`). Hybrid mode fuses top-`30` dense and BM25 pools via Reciprocal Rank Fusion (`k=60`).
-5. **Cross-Encoder Reranking & Per-Doc Cap:** Optional `dense+rerank` and `hybrid+rerank` modes rerank top-`30` candidates to top-`10` via `fastembed`'s `TextCrossEncoder` (`Xenova/ms-marco-MiniLM-L-6-v2`, `jinaai/jina-reranker-v1-tiny-en`), with optional `per_doc_cap` (`none`, `1`, `2`, `3`).
-6. **Staged Retrieval Evaluation & Small-Sample Caution:** See [docs/experiments.md](docs/experiments.md). Because **`n` is small (about 20 answerable dev questions), differences under about 10 points are noise**—evaluate alongside 1000-resample bootstrap 95% CIs, paired differences vs. `section_256` hybrid, and warm p50/p95 stage latencies. Unanswerable and advice rows log only `top1_dense_cosine` and `topk_scores` (zero hit metrics). `make mlflow-ui` opens the local `mlruns/` store, and static tables are written to `docs/results/`.
+4. **Lexical BM25 & Hybrid RRF:** Supports both `BM25Okapi` (`rank-bm25`) and eager sparse `bm25s` (`method="robertson"` for corpora with `N > 2`, matching `BM25Okapi`'s Robertson IDF and sharing exact lowercase alphanumeric tokenization `[a-z0-9]+`). Hybrid mode fuses top-`30` dense and BM25 pools via Reciprocal Rank Fusion (`k=60`).
+5. **Cross-Encoder Reranking & Per-Doc Cap:** Optional `dense+rerank` and `hybrid+rerank` modes rerank top-`10`/`20`/`30` candidates to top-`10` via `fastembed`'s `TextCrossEncoder` (`Xenova/ms-marco-MiniLM-L-6-v2`, `jinaai/jina-reranker-v1-tiny-en`), with `per_doc_cap` (`none`, `2`).
+6. **Staged Retrieval Evaluation & Noise-Aware Selection:** See [docs/experiments.md](docs/experiments.md). Because **`n` is small (about 20 answerable dev questions), differences under about 10 points are noise**—every stage computes 1000-resample paired-bootstrap 95% CIs against the stage peak `Span MRR`, retains all configs whose CI includes `0`, and selects the lowest total `p95` latency (tie-broken by index size). Unanswerable and advice rows log only `top1_dense_cosine` and `topk_scores` (zero hit metrics). Stage reports also record reranking overhead by pool size, per-query CPU time (`process_time`), and side-by-side original vs. paraphrased metrics (`make eval-paraphrase`). `make mlflow-ui` opens the local `mlruns/` store, and static tables are written to `docs/results/`.
 
 ## LLM Client Layer
 
@@ -80,9 +80,14 @@ See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
    make eval-pool
    make eval-finalize
    ```
-6. Run retrieval evaluation experiments & inspect MLflow UI:
+6. Verify staged pipeline on smoke set (`SMOKE - harness check only`), then run real dev stages, paraphrasing, and one-shot held-out test:
    ```bash
    make eval-smoke-export
-   make eval-retrieve SUITE=configs/experiments/smoke_existing.yaml EVAL_FILE=eval/smoke.jsonl
+   make run-stages SMOKE=1
+   make run-final-test SMOKE=1
+   # After human review + make eval-finalize:
+   make eval-paraphrase SPLIT=all
+   make run-stages                 # or make run-stages INCLUDE_BASE=1
+   make run-final-test             # hash-locked; pass FORCE=1 only if intentionally re-running
    make mlflow-ui
    ```

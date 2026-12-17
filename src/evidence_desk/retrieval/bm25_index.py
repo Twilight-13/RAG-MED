@@ -98,30 +98,38 @@ class BM25Index:
 
 
 class BM25SIndex:
-    """Eager sparse BM25 index backed by ``bm25s`` (Lucene BM25, shared ``tokenize_bm25``)."""
+    """Eager sparse BM25 index backed by ``bm25s`` using Robertson IDF (``N > 2``)."""
 
     DIRNAME = "bm25s_index"
     META_FILENAME = "meta.json"
 
-    def __init__(self, retriever, corpus_size: int) -> None:
+    def __init__(self, retriever, corpus_size: int, method: str = "robertson") -> None:
         self._retriever = retriever
         self._corpus_size = corpus_size
+        self._method = method
 
     @property
     def size(self) -> int:
         return self._corpus_size
 
+    @property
+    def method(self) -> str:
+        return self._method
+
     @classmethod
     def from_tokenized(cls, tokenized_corpus: list[list[str]]) -> "BM25SIndex":
         import bm25s
 
+        corpus_size = len(tokenized_corpus)
         if not tokenized_corpus:
-            return cls(retriever=None, corpus_size=0)
-        retriever = bm25s.BM25(method="lucene")
+            return cls(retriever=None, corpus_size=0, method="robertson")
+        # Robertson IDF yields 0 for df=1 when N<=2; keep Lucene on tiny 1-2 doc fixtures
+        method = "robertson" if corpus_size > 2 else "lucene"
+        retriever = bm25s.BM25(method=method)
         # bm25s rejects empty inner doc token lists if corpus has zero vocab
         safe_tokens = [toks if toks else [""] for toks in tokenized_corpus]
         retriever.index(safe_tokens, create_empty_token=True, show_progress=False)
-        return cls(retriever=retriever, corpus_size=len(tokenized_corpus))
+        return cls(retriever=retriever, corpus_size=corpus_size, method=method)
 
     @classmethod
     def build(cls, texts: Sequence[str]) -> "BM25SIndex":
@@ -155,7 +163,7 @@ class BM25SIndex:
             json.dumps(
                 {
                     "library": "bm25s",
-                    "method": "lucene",
+                    "method": self._method,
                     "tokenizer": "lowercase_alphanumeric",
                     "corpus_size": self._corpus_size,
                 },
@@ -173,12 +181,13 @@ class BM25SIndex:
         out_dir = directory / cls.DIRNAME
         meta = json.loads((out_dir / cls.META_FILENAME).read_text(encoding="utf-8"))
         corpus_size = int(meta["corpus_size"])
+        method = str(meta.get("method", "robertson"))
         if corpus_size == 0:
-            return cls(retriever=None, corpus_size=0)
+            return cls(retriever=None, corpus_size=0, method=method)
         retriever = bm25s.BM25.load(
             str(out_dir), load_corpus=False, mmap=False, allow_pickle=False, show_progress=False
         )
-        return cls(retriever=retriever, corpus_size=corpus_size)
+        return cls(retriever=retriever, corpus_size=corpus_size, method=method)
 
 
 def load_lexical_index(
@@ -201,7 +210,10 @@ def load_lexical_index(
 
     meta_path = directory / BM25SIndex.DIRNAME / BM25SIndex.META_FILENAME
     if meta_path.exists():
-        return BM25SIndex.load(directory)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected_method = "robertson" if int(meta.get("corpus_size", 0)) > 2 else "lucene"
+        if meta.get("method") == expected_method:
+            return BM25SIndex.load(directory)
 
     rank_json = directory / BM25Index.FILENAME
     if rank_json.exists():
