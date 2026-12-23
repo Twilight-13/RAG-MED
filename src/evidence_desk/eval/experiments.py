@@ -59,6 +59,19 @@ PRIMARY_METRIC_KEYS: tuple[str, ...] = (
 )
 
 
+SELECTABLE_MODES: frozenset[str] = frozenset({"hybrid", "hybrid+rerank"})
+LATENCY_TIE_TOLERANCE_MS: float = 100.0
+CPU_TIMER_MIN_MS: float = 16.0
+SELECTION_VERSION: str = "4c"
+
+
+def format_cpu_ms(ms: float) -> str:
+    """Format CPU time in ms, suppressing sub-quantum Windows timer noise."""
+    if ms < CPU_TIMER_MIN_MS:
+        return "n/a (below timer resolution)"
+    return f"{ms:.2f}"
+
+
 class RetrievalVariantConfig(BaseModel):
     """Single retrieval variant configuration evaluated by the harness."""
 
@@ -74,9 +87,15 @@ class RetrievalVariantConfig(BaseModel):
     fusion_pool_k: int = Field(default=DEFAULT_FUSION_POOL_K, ge=1)
     rerank_pool_k: int = Field(default=DEFAULT_RERANK_POOL_K, ge=1)
     rrf_k: int = Field(default=60, ge=0)
+    ablation_only: bool = False
 
     def resolved_index_ref(self) -> str:
         return self.index_ref or self.chunker
+
+
+def is_config_selectable(config: RetrievalVariantConfig) -> bool:
+    """Return True only for selectable production hybrid / hybrid+rerank configs."""
+    return config.mode in SELECTABLE_MODES and not config.ablation_only
 
 
 class ExperimentSuiteConfig(BaseModel):
@@ -102,20 +121,22 @@ def format_config_id(
     reranker: str | None = None,
     rerank_pool_k: int | None = None,
     per_doc_cap: int | None = None,
-    bm25_backend: BM25Backend = "rank_bm25",
+    bm25_backend: BM25Backend = "bm25s",
 ) -> str:
-    """Build deterministic config ID encoding chunker, embedder, mode, reranker, and BM25."""
+    """Build deterministic config ID; omit pool segment for non-rerank modes."""
     emb_slug = embedding_model.split("/")[-1].lower()
     rr_slug = reranker.split("/")[-1].lower() if reranker else "none"
-    pool_slug = f"pool{rerank_pool_k}" if rerank_pool_k is not None else "pool_none"
     cap_slug = f"cap{per_doc_cap}" if per_doc_cap is not None else "cap_none"
     bm25_slug = normalize_bm25_backend(bm25_backend)
-    return f"{chunker}__{emb_slug}__{mode}__{rr_slug}__{pool_slug}__{cap_slug}__{bm25_slug}"
+    if "rerank" in mode:
+        pool_val = rerank_pool_k if rerank_pool_k is not None else DEFAULT_RERANK_POOL_K
+        return f"{chunker}__{emb_slug}__{mode}__{rr_slug}__pool{pool_val}__{cap_slug}__{bm25_slug}"
+    return f"{chunker}__{emb_slug}__{mode}__{rr_slug}__{cap_slug}__{bm25_slug}"
 
 
 @dataclass(frozen=True)
 class StageSelectionTrace:
-    """Audit record for Step 4b noise-aware stage selection."""
+    """Audit record for Step 4c paraphrase-aware hybrid stage selection."""
 
     rule: str
     best_mrr_config_id: str
@@ -123,6 +144,11 @@ class StageSelectionTrace:
     winner_config_id: str
     runner_up_config_id: str
     rows: list[dict[str, Any]]
+    latency_tolerance_ms: float = LATENCY_TIE_TOLERANCE_MS
+    paraphrased_used: bool = False
+    non_selectable_config_ids: list[str] = field(default_factory=list)
+    reranker_gate_failed_ids: list[str] = field(default_factory=list)
+    latency_tied_config_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -651,41 +677,177 @@ def _compute_rerank_pool_costs(results: Sequence[ConfigEvalResult]) -> list[dict
 def select_stage_winner(
     results: Sequence[ConfigEvalResult],
     *,
+    paraphrased_results: Sequence[ConfigEvalResult] | None = None,
+    latency_tolerance_ms: float = LATENCY_TIE_TOLERANCE_MS,
     bootstrap_resamples: int = 1000,
     seed: int = 42,
 ) -> StageSelectionTrace:
-    """Apply Step 4b noise-aware selection rule across evaluated stage results."""
+    """Apply Step 4c paraphrase-aware hybrid selection rule across stage results."""
     if not results:
         raise ValueError("Cannot select stage winner from empty results")
 
+    para_by_id: dict[str, ConfigEvalResult] = {}
+    if paraphrased_results:
+        para_by_id = {p.config.config_id: p for p in paraphrased_results}
+        missing_para = [r.config.config_id for r in results if r.config.config_id not in para_by_id]
+        if missing_para:
+            raise ValueError(f"Paraphrased results missing entries for config_ids: {missing_para}")
+    para_used = bool(para_by_id)
+
+    selectable = [r for r in results if is_config_selectable(r.config)]
+    non_selectable_ids = [r.config.config_id for r in results if not is_config_selectable(r.config)]
+    if not selectable:
+        raise ValueError(
+            "No selectable hybrid or hybrid+rerank configs found; ablations cannot win a stage."
+        )
+
+    def _mean_mrr(res: ConfigEvalResult) -> float:
+        orig_mean = float(res.metric_summaries["span_mrr"]["mean"])
+        if para_used:
+            para_mean = float(para_by_id[res.config.config_id].metric_summaries["span_mrr"]["mean"])
+            return 0.5 * (orig_mean + para_mean)
+        return orig_mean
+
+    def _is_rerank(res: ConfigEvalResult) -> bool:
+        return "rerank" in res.config.mode
+
+    # Stage peak across ALL selectable configs (even if reranker gate later excludes it)
     best_mrr_res = max(
-        results,
+        selectable,
         key=lambda r: (
-            r.metric_summaries["span_mrr"]["mean"],
+            _mean_mrr(r),
             -r.latency_summary["total"]["p95_ms"],
+            0 if _is_rerank(r) else 1,
             -r.index_bytes,
+            r.config.config_id,
         ),
     )
-    ordered_ids = sorted(best_mrr_res.answerable_metrics.keys())
-    best_vals = _metric_array(best_mrr_res.answerable_metrics, ordered_ids, "span_mrr")
+
+    ordered_orig_ids = sorted(best_mrr_res.answerable_metrics.keys())
+    ordered_para_ids = (
+        sorted(para_by_id[best_mrr_res.config.config_id].answerable_metrics.keys())
+        if para_used
+        else []
+    )
+
+    # Reranker significance gate: a hybrid+rerank config may win only if its
+    # paired-bootstrap 95% CI vs EVERY selectable non-reranked config excludes 0
+    # (ci_low > 0.0) on BOTH original and paraphrased sets.
+    non_rerank_selectable = [r for r in selectable if not _is_rerank(r)]
+    reranker_gate_failed_ids: list[str] = []
+    reranker_gate_passed_map: dict[str, bool] = {}
+
+    for res in selectable:
+        if not _is_rerank(res) or not non_rerank_selectable:
+            reranker_gate_passed_map[res.config.config_id] = True
+            continue
+        rr_orig_vals = _metric_array(res.answerable_metrics, ordered_orig_ids, "span_mrr")
+        rr_para_vals = (
+            _metric_array(
+                para_by_id[res.config.config_id].answerable_metrics,
+                ordered_para_ids,
+                "span_mrr",
+            )
+            if para_used
+            else []
+        )
+        passed_all = True
+        for nr in non_rerank_selectable:
+            nr_orig_vals = _metric_array(nr.answerable_metrics, ordered_orig_ids, "span_mrr")
+            _, orig_lo, _ = paired_bootstrap_difference(
+                rr_orig_vals, nr_orig_vals, n_resamples=bootstrap_resamples, seed=seed
+            )
+            if orig_lo <= 0.0:
+                passed_all = False
+                break
+            if para_used:
+                nr_para_vals = _metric_array(
+                    para_by_id[nr.config.config_id].answerable_metrics,
+                    ordered_para_ids,
+                    "span_mrr",
+                )
+                _, para_lo, _ = paired_bootstrap_difference(
+                    rr_para_vals, nr_para_vals, n_resamples=bootstrap_resamples, seed=seed
+                )
+                if para_lo <= 0.0:
+                    passed_all = False
+                    break
+        reranker_gate_passed_map[res.config.config_id] = passed_all
+        if not passed_all:
+            reranker_gate_failed_ids.append(res.config.config_id)
+
+    eligible = [r for r in selectable if reranker_gate_passed_map[r.config.config_id]]
+    comp_peak_res = (
+        best_mrr_res
+        if best_mrr_res in eligible
+        else max(
+            eligible,
+            key=lambda r: (
+                _mean_mrr(r),
+                -r.latency_summary["total"]["p95_ms"],
+                0 if _is_rerank(r) else 1,
+                -r.index_bytes,
+                r.config.config_id,
+            ),
+        )
+    )
+
+    best_orig_vals = _metric_array(comp_peak_res.answerable_metrics, ordered_orig_ids, "span_mrr")
+    best_para_vals = (
+        _metric_array(
+            para_by_id[comp_peak_res.config.config_id].answerable_metrics,
+            ordered_para_ids,
+            "span_mrr",
+        )
+        if para_used
+        else []
+    )
 
     within_noise_ids: list[str] = []
-    within_noise_results: list[ConfigEvalResult] = []
+    within_noise_eligible: list[ConfigEvalResult] = []
     trace_rows: list[dict[str, Any]] = []
 
     for res in results:
-        if res.config.config_id == best_mrr_res.config.config_id:
+        sel = is_config_selectable(res.config)
+        gate_ok = reranker_gate_passed_map.get(res.config.config_id, False) if sel else False
+        orig_mean = float(res.metric_summaries["span_mrr"]["mean"])
+        para_mean = (
+            float(para_by_id[res.config.config_id].metric_summaries["span_mrr"]["mean"])
+            if para_used
+            else None
+        )
+        combined_mean = _mean_mrr(res)
+
+        if res.config.config_id == comp_peak_res.config.config_id:
             d_mean, d_lo, d_hi = 0.0, 0.0, 0.0
-            is_within = True
+            pd_mean, pd_lo, pd_hi = (0.0, 0.0, 0.0) if para_used else (None, None, None)
+            within_orig = True
+            within_para = True
         else:
-            cand_vals = _metric_array(res.answerable_metrics, ordered_ids, "span_mrr")
+            cand_orig_vals = _metric_array(res.answerable_metrics, ordered_orig_ids, "span_mrr")
             d_mean, d_lo, d_hi = paired_bootstrap_difference(
-                cand_vals,
-                best_vals,
+                cand_orig_vals,
+                best_orig_vals,
                 n_resamples=bootstrap_resamples,
                 seed=seed,
             )
-            is_within = bool(d_lo <= 0.0 <= d_hi)
+            within_orig = bool(d_lo <= 0.0 <= d_hi)
+            if para_used:
+                cand_para_vals = _metric_array(
+                    para_by_id[res.config.config_id].answerable_metrics,
+                    ordered_para_ids,
+                    "span_mrr",
+                )
+                pd_mean, pd_lo, pd_hi = paired_bootstrap_difference(
+                    cand_para_vals,
+                    best_para_vals,
+                    n_resamples=bootstrap_resamples,
+                    seed=seed,
+                )
+                within_para = bool(pd_lo <= 0.0 <= pd_hi)
+            else:
+                pd_mean, pd_lo, pd_hi = None, None, None
+                within_para = True
 
         res.paired_diffs_vs_best = {
             "span_mrr": {
@@ -694,44 +856,86 @@ def select_stage_winner(
                 "ci_high": round(d_hi, 4),
             }
         }
-        if is_within:
+        if para_used and pd_mean is not None and pd_lo is not None and pd_hi is not None:
+            res.paired_diffs_vs_best["span_mrr_paraphrased"] = {
+                "diff_mean": round(pd_mean, 4),
+                "ci_low": round(pd_lo, 4),
+                "ci_high": round(pd_hi, 4),
+            }
+
+        is_within_both = within_orig and within_para
+        if sel and gate_ok and is_within_both:
             within_noise_ids.append(res.config.config_id)
-            within_noise_results.append(res)
+            within_noise_eligible.append(res)
+
+        if not sel:
+            reason = "ablation_only"
+        elif not gate_ok:
+            reason = "reranker_gate_failed"
+        elif not within_orig and not within_para:
+            reason = "below_peak_both"
+        elif not within_orig:
+            reason = "below_peak_orig"
+        elif not within_para:
+            reason = "below_peak_para"
+        else:
+            reason = "within_noise"
 
         trace_rows.append(
             {
                 "config_id": res.config.config_id,
-                "span_mrr": res.metric_summaries["span_mrr"]["mean"],
+                "selectable": sel,
+                "reranker_gate_passed": gate_ok,
+                "span_mrr": round(orig_mean, 4),
+                "para_span_mrr": round(para_mean, 4) if para_mean is not None else None,
+                "mean_span_mrr": round(combined_mean, 4),
                 "diff_vs_best": round(d_mean, 4),
                 "ci_low": round(d_lo, 4),
                 "ci_high": round(d_hi, 4),
-                "within_noise": is_within,
+                "para_diff_vs_best": round(pd_mean, 4) if pd_mean is not None else None,
+                "para_ci_low": round(pd_lo, 4) if pd_lo is not None else None,
+                "para_ci_high": round(pd_hi, 4) if pd_hi is not None else None,
+                "within_noise_orig": within_orig,
+                "within_noise_para": within_para,
+                "within_noise": is_within_both,
+                "latency_tied": False,
                 "total_p95_ms": res.latency_summary["total"]["p95_ms"],
                 "cpu_p95_ms": res.latency_summary.get("cpu", {}).get("p95_ms", 0.0),
                 "index_bytes": res.index_bytes,
                 "selected": False,
+                "status_reason": reason,
             }
         )
 
-    ranked_within = sorted(
-        within_noise_results,
+    # Latency tolerance tie-breaking among eligible within-noise configs
+    min_p95 = min(r.latency_summary["total"]["p95_ms"] for r in within_noise_eligible)
+    latency_tied = [
+        r
+        for r in within_noise_eligible
+        if r.latency_summary["total"]["p95_ms"] <= min_p95 + latency_tolerance_ms
+    ]
+    latency_tied_ids = [r.config.config_id for r in latency_tied]
+    ranked_tied = sorted(
+        latency_tied,
         key=lambda r: (
-            r.latency_summary["total"]["p95_ms"],
+            1 if _is_rerank(r) else 0,
             r.index_bytes,
-            -r.metric_summaries["span_mrr"]["mean"],
+            -_mean_mrr(r),
+            r.latency_summary["total"]["p95_ms"],
             r.config.config_id,
         ),
     )
-    winner = ranked_within[0]
-    if len(ranked_within) >= 2:
-        runner_up = ranked_within[1]
+    winner = ranked_tied[0]
+    if len(ranked_tied) >= 2:
+        runner_up = ranked_tied[1]
     else:
-        others = [r for r in results if r.config.config_id != winner.config.config_id]
+        others = [r for r in selectable if r.config.config_id != winner.config.config_id]
         if others:
             runner_up = sorted(
                 others,
                 key=lambda r: (
-                    -r.metric_summaries["span_mrr"]["mean"],
+                    -_mean_mrr(r),
+                    1 if _is_rerank(r) else 0,
                     r.latency_summary["total"]["p95_ms"],
                     r.index_bytes,
                     r.config.config_id,
@@ -741,12 +945,23 @@ def select_stage_winner(
             runner_up = winner
 
     for row in trace_rows:
+        if row["config_id"] in latency_tied_ids:
+            row["latency_tied"] = True
         if row["config_id"] == winner.config.config_id:
             row["selected"] = True
+            row["status_reason"] = "winner"
 
+    sets_label = "original + paraphrased" if para_used else "original"
+    both_label = "BOTH sets" if para_used else "original"
     rule = (
-        "Among configs whose paired-bootstrap 95% CI for (config - stage_best_span_mrr) "
-        "includes 0, pick lowest total p95 latency, then smallest index bytes."
+        f"Selectable only: hybrid and hybrid+rerank (production bm25s). "
+        f"Peak = highest mean Span-MRR across {sets_label}. "
+        "Reranked configs win only if paired-bootstrap 95% CI vs every non-reranked "
+        f"selectable config excludes 0 (ci_low > 0) on {both_label}. "
+        f"Within-noise = 95% CI vs peak includes 0 on {both_label}. "
+        f"Latency tolerance = {latency_tolerance_ms:.0f} ms "
+        f"(p95 <= min_p95 + {latency_tolerance_ms:.0f} ms tie); "
+        "ties broken by no reranker, then smaller index footprint, then higher mean Span-MRR."
     )
     return StageSelectionTrace(
         rule=rule,
@@ -755,6 +970,11 @@ def select_stage_winner(
         winner_config_id=winner.config.config_id,
         runner_up_config_id=runner_up.config.config_id,
         rows=trace_rows,
+        latency_tolerance_ms=latency_tolerance_ms,
+        paraphrased_used=para_used,
+        non_selectable_config_ids=non_selectable_ids,
+        reranker_gate_failed_ids=reranker_gate_failed_ids,
+        latency_tied_config_ids=latency_tied_ids,
     )
 
 
@@ -787,50 +1007,68 @@ def write_stage_reports(
     md_path = out_dir / f"{stage}.md"
     json_path = out_dir / "results.json"
 
-    trace = selection_trace or select_stage_winner(results)
+    trace = selection_trace or select_stage_winner(results, paraphrased_results=paraphrased_results)
     winner = next(r for r in results if r.config.config_id == trace.winner_config_id)
     bm25_comps = _compute_bm25_comparisons(results)
     rerank_costs = _compute_rerank_pool_costs(results)
     sample_res = results[0]
+    para_sha = paraphrased_results[0].eval_file_sha256 if paraphrased_results else None
 
     lines: list[str] = [f"# Retrieval Evaluation Results — Stage `{stage}` (`{split_name}`)\n"]
     if is_smoke:
         lines.append(
             "> **SMOKE - harness check only**  \n"
-            "> Executed on `eval/smoke.jsonl` (unreviewed candidate export) solely for "
-            "harness verification. Do **not** cite these numbers as benchmark findings.\n"
+            "> Executed on `eval/smoke.jsonl` (unreviewed candidate export; smoke copy used as "
+            "paraphrased set purely to exercise the dual-set path). Do **not** cite these numbers "
+            "as benchmark findings.\n"
         )
     non_ans_count = len(sample_res.per_query_rows) - len(sample_res.answerable_metrics)
     winner_mrr = winner.metric_summaries["span_mrr"]["mean"]
     winner_p95 = winner.latency_summary["total"]["p95_ms"]
     winner_cpu_p50 = winner.latency_summary.get("cpu", {}).get("p50_ms", 0.0)
     winner_cpu_p95 = winner.latency_summary.get("cpu", {}).get("p95_ms", 0.0)
-    est_qps = (1000.0 / winner_cpu_p50) if winner_cpu_p50 > 0 else 0.0
+    cpu_p50_str = format_cpu_ms(winner_cpu_p50)
+    cpu_p95_str = format_cpu_ms(winner_cpu_p95)
+    est_qps_str = (
+        f"~{1000.0 / winner_cpu_p50:.1f} single-vCPU queries/s at p50"
+        if winner_cpu_p50 >= CPU_TIMER_MIN_MS
+        else "n/a (below timer resolution)"
+    )
     lines.extend(
         [
             f"- **Generated:** {datetime.now(tz=UTC).isoformat(timespec='seconds')}",
+            f"- **Selection Version:** `{SELECTION_VERSION}`",
             f"- **Corpus SHA-256:** `{sample_res.corpus_sha256}`",
             f"- **Eval File SHA-256:** `{sample_res.eval_file_sha256}`",
+            f"- **Paraphrased Eval SHA-256:** `{para_sha or 'n/a'}`",
             f"- **Baseline Config:** `{baseline_config_id}`",
             f"- **Answerable Queries:** `{len(sample_res.answerable_metrics)}` | "
             f"**Non-Answerable/Advice Queries:** `{non_ans_count}`",
+            f"- **Latency Tie Tolerance:** `{trace.latency_tolerance_ms:.0f} ms`",
             f"- **Selection Rule:** {trace.rule}",
-            f"- **Peak Span MRR Config:** `{trace.best_mrr_config_id}`",
-            f"- **Configs Within Noise (95% CI includes 0):** "
+            f"- **Peak Selectable Config (Mean Span MRR):** `{trace.best_mrr_config_id}`",
+            f"- **Ablation-Only (Cannot Win):** "
+            f"{', '.join(f'`{cid}`' for cid in trace.non_selectable_config_ids) or 'none'}",
+            f"- **Reranker Gate Failed:** "
+            f"{', '.join(f'`{cid}`' for cid in trace.reranker_gate_failed_ids) or 'none'}",
+            f"- **Configs Within Noise (Both Sets):** "
             f"{', '.join(f'`{cid}`' for cid in trace.within_noise_config_ids)}",
+            f"- **Latency-Tied Within {trace.latency_tolerance_ms:.0f} ms:** "
+            f"{', '.join(f'`{cid}`' for cid in trace.latency_tied_config_ids)}",
             f"- **Selected Winner:** `{winner.config.config_id}` "
-            f"(Span MRR={winner_mrr:.4f}, p95 total={winner_p95:.2f} ms, "
+            f"(Orig Span MRR={winner_mrr:.4f}, p95 total={winner_p95:.2f} ms, "
             f"index={winner.index_bytes / (1024 * 1024):.2f} MiB) | "
             f"**Runner-up:** `{trace.runner_up_config_id}`\n",
             "## Retrieval Quality Metrics (95% Bootstrap CIs, 1000 resamples)\n",
-            "| Config ID | Chunker | Mode | Reranker | Pool K | Cap | BM25 | "
+            "| Config ID | Selectable | Chunker | Mode | Reranker | Pool K | Cap | BM25 | "
             "Span Hit@1 | Span Hit@5 | Span Hit@10 | Doc Hit@10 | Span MRR [95% CI] | "
             "Paired Diff Span MRR | nDCG@10 | Multi All-Docs@10 | MLflow Run |",
-            "|---|---|---|---|---:|---:|---|---|---|---|---|---|---|---|---|---|",
+            "|---|---|---|---|---|---:|---:|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
     for res in results:
+        sel_str = "yes" if is_config_selectable(res.config) else "ablation"
         cap_str = "none" if res.config.per_doc_cap is None else str(res.config.per_doc_cap)
         rr_str = res.config.reranker or "none"
         pool_str = str(res.config.rerank_pool_k) if "rerank" in res.config.mode else "-"
@@ -841,8 +1079,9 @@ def write_stage_reports(
         )
         run_short = (res.mlflow_run_id or "none")[:8]
         lines.append(
-            f"| `{res.config.config_id}` | `{res.config.chunker}` | `{res.config.mode}` | "
-            f"`{rr_str}` | {pool_str} | {cap_str} | `{res.config.bm25_backend}` | "
+            f"| `{res.config.config_id}` | {sel_str} | `{res.config.chunker}` | "
+            f"`{res.config.mode}` | `{rr_str}` | {pool_str} | {cap_str} | "
+            f"`{res.config.bm25_backend}` | "
             f"{ms['span_hit_at_1']['mean']:.3f} | {ms['span_hit_at_5']['mean']:.3f} | "
             f"{ms['span_hit_at_10']['mean']:.3f} | {ms['doc_hit_at_10']['mean']:.3f} | "
             f"{_fmt_ci(ms['span_mrr'])} | {_fmt_diff(pd['span_mrr'])} | "
@@ -851,10 +1090,11 @@ def write_stage_reports(
 
     lines.extend(
         [
-            "\n## Noise-Aware Selection Trace\n",
-            "| Config ID | Span MRR | Diff vs Stage Best [95% CI] | Within Noise | "
-            "Total p95 (ms) | Index Size (MiB) | Pick |",
-            "|---|---:|---|---|---:|---:|---|",
+            "\n## Paraphrase-Aware Selection Trace\n",
+            "| Config ID | Role | Orig MRR | Para MRR | Mean MRR | "
+            "Orig Diff vs Peak [95% CI] | Para Diff vs Peak [95% CI] | "
+            "Within Noise | Gate | Lat Tied | Total p95 (ms) | Index (MiB) | Pick |",
+            "|---|---|---:|---:|---:|---|---|---|---|---|---:|---:|---|",
         ]
     )
     for row in trace.rows:
@@ -863,11 +1103,29 @@ def write_stage_reports(
             if row["selected"]
             else ("runner-up" if row["config_id"] == trace.runner_up_config_id else "-")
         )
+        role_str = "selectable" if row.get("selectable", True) else "ablation"
+        para_mrr_str = (
+            f"{row['para_span_mrr']:.4f}" if row.get("para_span_mrr") is not None else "n/a"
+        )
+        para_diff_str = (
+            f"{row['para_diff_vs_best']:+.4f} "
+            f"[{row['para_ci_low']:+.4f}, {row['para_ci_high']:+.4f}]"
+            if row.get("para_diff_vs_best") is not None
+            else "n/a"
+        )
+        gate_str = (
+            "n/a"
+            if not row.get("selectable", True)
+            else ("pass" if row.get("reranker_gate_passed", True) else "FAIL")
+        )
+        lat_tied_str = "yes" if row.get("latency_tied", False) else "no"
         lines.append(
-            f"| `{row['config_id']}` | {row['span_mrr']:.4f} | "
+            f"| `{row['config_id']}` | {role_str} | {row['span_mrr']:.4f} | {para_mrr_str} | "
+            f"{row.get('mean_span_mrr', row['span_mrr']):.4f} | "
             f"{row['diff_vs_best']:+.4f} [{row['ci_low']:+.4f}, {row['ci_high']:+.4f}] | "
-            f"{'yes' if row['within_noise'] else 'no'} | "
-            f"{row['total_p95_ms']:.2f} | {row['index_bytes'] / (1024 * 1024):.2f} | {pick} |"
+            f"{para_diff_str} | {'yes' if row['within_noise'] else 'no'} | {gate_str} | "
+            f"{lat_tied_str} | {row['total_p95_ms']:.2f} | "
+            f"{row['index_bytes'] / (1024 * 1024):.2f} | {pick} |"
         )
 
     lines.extend(
@@ -889,12 +1147,11 @@ def write_stage_reports(
             f"{lt['fusion']['p50_ms']:.2f} / {lt['fusion']['p95_ms']:.2f} | "
             f"{lt['rerank']['p50_ms']:.2f} / {lt['rerank']['p95_ms']:.2f} | "
             f"{lt['total']['p50_ms']:.2f} / {lt['total']['p95_ms']:.2f} | "
-            f"{cpu_stat['p50_ms']:.2f} / {cpu_stat['p95_ms']:.2f} |"
+            f"{format_cpu_ms(cpu_stat['p50_ms'])} / {format_cpu_ms(cpu_stat['p95_ms'])} |"
         )
     lines.append(
         f"\n- **Per-query CPU estimate (`{winner.config.config_id}`):** "
-        f"p50={winner_cpu_p50:.2f} ms, p95={winner_cpu_p95:.2f} ms CPU-time/query "
-        f"(~{est_qps:.1f} single-vCPU queries/s at p50)."
+        f"p50={cpu_p50_str}, p95={cpu_p95_str} ({est_qps_str})."
     )
 
     if rerank_costs:
@@ -985,15 +1242,22 @@ def write_stage_reports(
         "split": split_name,
         "label": "SMOKE - harness check only" if is_smoke else "eval",
         "is_smoke": is_smoke,
+        "selection_version": SELECTION_VERSION,
         "generated_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "corpus_sha256": sample_res.corpus_sha256,
         "eval_file_sha256": sample_res.eval_file_sha256,
+        "paraphrased_eval_file_sha256": para_sha,
         "baseline_config_id": baseline_config_id,
         "winner_config_id": winner.config.config_id,
         "selection_trace": {
             "rule": trace.rule,
+            "latency_tolerance_ms": trace.latency_tolerance_ms,
+            "paraphrased_used": trace.paraphrased_used,
             "best_mrr_config_id": trace.best_mrr_config_id,
+            "non_selectable_config_ids": trace.non_selectable_config_ids,
+            "reranker_gate_failed_ids": trace.reranker_gate_failed_ids,
             "within_noise_config_ids": trace.within_noise_config_ids,
+            "latency_tied_config_ids": trace.latency_tied_config_ids,
             "winner_config_id": trace.winner_config_id,
             "runner_up_config_id": trace.runner_up_config_id,
             "rows": trace.rows,

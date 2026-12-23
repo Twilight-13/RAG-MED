@@ -371,7 +371,8 @@ def test_staged_pipeline_and_final_test_lock_offline(tmp_path: Path) -> None:
     assert set(summary.stage_traces.keys()) == {"stage_a", "stage_b_pre", "stage_b", "stage_c"}
     stage_b_md = (results_dir / "smoke_stage_b.md").read_text(encoding="utf-8")
     assert "SMOKE - harness check only" in stage_b_md
-    assert "## Noise-Aware Selection Trace" in stage_b_md
+    assert "## Paraphrase-Aware Selection Trace" in stage_b_md
+    assert "Latency Tie Tolerance:" in stage_b_md
     assert "## Reranking Latency Cost by `rerank_pool_k`" in stage_b_md
     assert "Per-query CPU estimate" in stage_b_md
 

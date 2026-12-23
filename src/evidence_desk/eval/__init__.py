@@ -1,6 +1,8 @@
 """Evaluation dataset sampling, candidate generation, review export, and split finalization."""
 
 from evidence_desk.eval.experiments import (
+    LATENCY_TIE_TOLERANCE_MS,
+    SELECTABLE_MODES,
     ConfigEvalResult,
     ExperimentSuiteConfig,
     RetrievalVariantConfig,
@@ -8,6 +10,8 @@ from evidence_desk.eval.experiments import (
     attach_paired_differences,
     evaluate_retrieval_config,
     format_config_id,
+    format_cpu_ms,
+    is_config_selectable,
     load_experiment_suite,
     log_result_to_mlflow,
     run_experiment_suite,
@@ -73,7 +77,9 @@ from evidence_desk.eval.stages import (
 
 __all__ = [
     "CANDIDATE_TARGETS",
+    "LATENCY_TIE_TOLERANCE_MS",
     "PROTOCOL_MINIMUMS",
+    "SELECTABLE_MODES",
     "STEP3C_TARGET_ADVICE_SEEKING",
     "STEP3C_TARGET_MULTI_DOC",
     "STEP3C_TARGET_SINGLE_DOC",
@@ -108,10 +114,12 @@ __all__ = [
     "export_smoke_eval_set",
     "finalize_eval_set",
     "format_config_id",
+    "format_cpu_ms",
     "generate_eval_candidates",
     "generate_paraphrase_set",
     "has_banned_deictic_phrase",
     "is_chunk_span_hit",
+    "is_config_selectable",
     "load_candidates",
     "load_eval_examples",
     "load_experiment_suite",

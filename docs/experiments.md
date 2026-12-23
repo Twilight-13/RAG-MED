@@ -1,6 +1,6 @@
 # Retrieval Evaluation Protocol & Experiment Plan (`evidence-desk`)
 
-> **Scope:** Step 4/4b evaluates **retrieval quality and latency only**. Experiment runs never call an answer-generation LLM; only offline corpus-prep utilities (`make eval-paraphrase`) rewrite/verify benchmark questions.
+> **Scope:** Step 4/4b/4c evaluates **retrieval quality and latency only**. Experiment runs never call an answer-generation LLM; only offline corpus-prep utilities (`make eval-paraphrase`) rewrite/verify benchmark questions.
 
 ---
 
@@ -8,11 +8,12 @@
 
 - **Corpus Binding:** All runs assert `assert_corpus_matches()` against [corpus_manifest.json](file:///d:/My%20Projects/Portfolio%20Project%201/data/medical/corpus_manifest.json) (`corpus_sha256`: `dc4d7fb167c6effe9a51ecd2b5bbd6c4f8cff1bff52ee9bdf376b301de42d73a`, 400 CC BY / CC0 documents).
 - **Development vs. Held-Out Test Splits:**
-  - Staged selection (`make run-stages`) runs over `eval/dev.jsonl` only (~20 answerable rows + stratified `unanswerable_ood`, `unanswerable_hard`, and `advice_seeking` rows).
-  - `make run-final-test` executes `eval/test.jsonl` **once only** for three configurations: the baseline (`section_256` + `hybrid` + `BAAI/bge-small-en-v1.5`), the selected best configuration from `configs/experiments/selected.yaml`, and the stage runner-up. It writes `eval/final_test.lock.json` recording the SHA-256 of `eval/test.jsonl` and refuses re-execution unless `--force` is explicitly passed (logged cleanly).
-  - **Paraphrase Robustness (`make eval-paraphrase`):** Evaluates the baseline, selected winner, and runner-up side by side on `eval/dev_paraphrased.jsonl` / `eval/test_paraphrased.jsonl` (pinned `gemini-3.5-flash-lite` rewrite avoiding rare evidence words + pinned `groq/qwen/qwen3.8-27b` answerability verification, preserving original `gold_spans + extra_gold_spans`).
+  - Staged selection (`make run-stages`) runs over **both** `eval/dev.jsonl` and `eval/dev_paraphrased.jsonl`. If `eval/dev_paraphrased.jsonl` is missing during a real run, it fails fast with the exact fix (`make eval-paraphrase SPLIT=dev`).
+  - `make run-final-test` executes `eval/test.jsonl` **once only** for three configurations: the baseline (`section_256` + `hybrid` + `BAAI/bge-small-en-v1.5` + `bm25s`), the selected best configuration from `configs/experiments/selected.yaml`, and the stage runner-up. It writes `eval/final_test.lock.json` recording the SHA-256 of `eval/test.jsonl` and refuses re-execution unless `--force` is explicitly passed (logged cleanly).
+  - **Paraphrase Robustness (`make eval-paraphrase`):** Generates `eval/dev_paraphrased.jsonl` / `eval/test_paraphrased.jsonl` (pinned `gemini-3.5-flash-lite` rewrite avoiding rare evidence words + pinned `groq/qwen/qwen3.8-27b` answerability verification, preserving original `gold_spans + extra_gold_spans`). Every stage evaluates original and paraphrased sets together for selection; `make run-final-test` reports them side by side.
 - **Smoke Set (`eval/smoke.jsonl`):**
   - Exported from answerable rows in `eval/candidates.jsonl` via `make eval-smoke-export` strictly for plumbing verification (`make run-stages SMOKE=1` / `python -m evidence_desk run-stages --smoke`, `make run-final-test SMOKE=1`).
+  - In `--smoke` mode, `eval/smoke.jsonl` is copied to `eval/smoke_paraphrased.jsonl` purely to exercise the dual-set selection code path, clearly labelled **`SMOKE - harness check only`**.
   - Every smoke table, Markdown report, JSON artifact, and MLflow run is stamped **`SMOKE - harness check only`** and must never be cited as scientific/benchmark findings.
 
 ---
@@ -36,31 +37,42 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 
 ---
 
-## 3. Noise-Aware Stage Selection Rule & Trimmed Grid
+## 3. Paraphrase-Aware Hybrid Selection Rule & Trimmed Grid
+
+### Selectable vs. Ablation Configs
+- **Selectable winners:** Only **`hybrid`** and **`hybrid+rerank`** configurations (using production `bm25s`) may be selected as stage winners.
+- **Ablation-only rows:** `dense`, `bm25`-only, `dense+rerank`, and `rank_bm25` rows still run and appear in every stage table for diagnostic and rank-agreement reporting, but **cannot win**.
+- **Rationale:** The product must handle paraphrased user questions reliably (where lexical-only BM25 degrades), and Stage C (embedding sweep) requires a dense retrieval component.
 
 ### Selection Rule (Applied at Every Stage)
-1. Identify the stage's peak configuration by mean `dev` **Span MRR** (`best_mrr_config`).
-2. Compute the `1000`-resample paired-bootstrap **95% CI** for `Span_MRR(config) - Span_MRR(best_mrr_config)` for every configuration in the stage (`ci_low`, `ci_high`).
-3. Collect all configurations whose paired Span-MRR difference 95% CI **includes `0`** (`ci_low <= 0.0 <= ci_high` — statistically indistinguishable within bootstrap noise on small `n`).
-4. Among those within-noise configurations, select the one with the **lowest total `p95` latency (ms)**, breaking further ties by the **smallest on-disk index footprint** (`file_sizes_bytes.total_bytes`).
-5. Every stage report explicitly logs this rule, lists all configurations within noise of `best_mrr_config`, and names the final selected winner and runner-up.
+1. **Dual-set evaluation:** Evaluate every config on **both** the original set (`eval/dev.jsonl`) and the paraphrased set (`eval/dev_paraphrased.jsonl`). Define `mean_span_mrr = (orig_span_mrr + para_span_mrr) / 2`.
+2. **Stage peak:** Among **selectable** configs, identify the peak configuration (`best_mrr_config`) by highest `mean_span_mrr` (ties broken by lower `total p95` latency, then no reranker, then smaller index bytes).
+3. **Reranker significance gate:** A reranked config (`hybrid+rerank`) may win **only** if its paired-bootstrap improvement `(reranked - non_reranked)` has a 95% CI **excluding `0`** (`ci_low > 0.0`) on **BOTH** the original set AND the paraphrased set against **every** selectable non-reranked (`hybrid` + `bm25s`) config in the stage. (In `stage_b_pre`, all candidates are reranked, so no non-reranked comparator exists and the gate passes vacuously.)
+4. **Dual-set within-noise filter:** Among selectable configs that pass step 3, retain a config as "within noise" only if its `1000`-resample paired-bootstrap 95% CI for `(config - best_mrr_config)` **includes `0`** (`ci_low <= 0.0 <= ci_high`) on the **original set AND on the paraphrased set**. If `best_mrr_config` itself was a reranked config excluded by step 3, fall back to the highest-`mean_span_mrr` eligible config as the comparator peak for step 4.
+5. **Latency tolerance (`100 ms`) & tie-breaking:** Let `min_p95` be the lowest total `p95` latency (ms) among the remaining eligible within-noise configs. Treat every config with `total_p95_ms <= min_p95 + 100.0` as **tied on latency**. Among latency-tied configs, prefer in order:
+   1. **No reranker** (`hybrid` over `hybrid+rerank`),
+   2. **Smaller on-disk index footprint** (`file_sizes_bytes.total_bytes`),
+   3. Higher `mean_span_mrr`.
+6. Every stage report prints the `100 ms` latency tolerance, these rules, which configs are selectable vs. ablation-only, which rerankers passed/failed the gate, which configs are within noise on **both** sets, and the final winner and runner-up.
 
 ### Config ID Naming Convention
-Every `config_id` explicitly encodes:
-`<chunker>__<embed_short>__<mode>__<reranker_short>__pool<rerank_pool_k|_none>__cap<per_doc_cap|_none>__<bm25_backend>`
+- **Rerank modes (`dense+rerank`, `hybrid+rerank`):**
+  `<chunker>__<embed_short>__<mode>__<reranker_short>__pool<rerank_pool_k>__cap<per_doc_cap|_none>__<bm25_backend>`
+- **Non-rerank modes (`dense`, `bm25`, `hybrid`):** no pool segment —
+  `<chunker>__<embed_short>__<mode>__<reranker_short>__cap<per_doc_cap|_none>__<bm25_backend>`
 
-### Trimmed Experiment Stages (`make run-stages`)
-- **Stage A — Chunking Sweep (`BAAI/bge-small-en-v1.5`):**
-  Evaluate all five chunking configurations (`section_256`, `fixed_256`, `section_512`, `fixed_512`, `section_256_noheader`) across `dense` and `hybrid` (`rank_bm25`, `per_doc_cap=none`). Built via `make build-all-indexes` (skips indexes whose `corpus_sha256` and `model_name` already match).
+### Trimmed Experiment Stages (`make run-stages`, Resumable per Stage)
+- **Resumability & `--build-missing`:** Stages run in order (`stage_a` -> `stage_b_pre` -> `stage_b` -> `stage_c`). If a stage's report entry already exists in `docs/results/results.json` and its input hashes (`corpus_sha256`, `eval_file_sha256`, `paraphrased_eval_file_sha256`, `config_ids`, `selection_version`) match, it is skipped automatically. Pass `--rerun-stage <stage>` (or `make run-stages RERUN_STAGE=stage_b`) to force re-running a stage. Pass `--build-missing` (or `make run-stages BUILD_MISSING=1`) to build any missing Stage C alternate-embedder index with estimated build time and logging; without it, Stage C fails fast with the exact build command.
+- **Stage A — Chunking Sweep (`BAAI/bge-small-en-v1.5`, production `bm25s`):**
+  Evaluate all five chunking configurations (`section_256`, `fixed_256`, `section_512`, `fixed_512`, `section_256_noheader`) across `dense` (ablation-only) and `hybrid` (`bm25s`, selectable, `per_doc_cap=none`).
 - **Stage B Pre-Stage — Reranker Selection (on Stage A Winner):**
-  Compare `Xenova/ms-marco-MiniLM-L-6-v2` (`0.08 GB`) vs. `jinaai/jina-reranker-v1-tiny-en` (`0.13 GB`) using `hybrid+rerank` with `rerank_pool_k=30` and `per_doc_cap=none`; pass the selected reranker into Stage B.
+  Compare `Xenova/ms-marco-MiniLM-L-6-v2` (`0.08 GB`) vs. `jinaai/jina-reranker-v1-tiny-en` (`0.13 GB`) using `hybrid+rerank` with `bm25s`, `rerank_pool_k=30`, and `per_doc_cap=none`; pass the selected reranker into Stage B.
 - **Stage B — Retrieval Variants (on Stage A Winner):**
-  - Base & lexical backends: `dense`, `bm25` (`rank_bm25`), `bm25` (`bm25s`), `hybrid` (`rank_bm25`), `hybrid` (`bm25s`).
-  - `per_doc_cap` in `{none, 2}` on `hybrid`.
-  - Cross-encoder `hybrid+rerank` with the Stage B Pre-Stage winner across `rerank_pool_k` in `{10, 20, 30}` and `per_doc_cap` in `{none, 2}` (plus `dense+rerank` at `rerank_pool_k=30`, `per_doc_cap=none`).
+  - Ablation-only rows: `dense`, `bm25` (`rank_bm25`), `bm25` (`bm25s`), `hybrid` (`rank_bm25`, `cap in {none, 2}` for rank-agreement reporting), `dense+rerank` (`pool=30`, `cap=none`).
+  - Selectable production rows: `hybrid` (`bm25s`, `cap in {none, 2}`), and `hybrid+rerank` (`bm25s`, Stage B Pre-Stage winner, `rerank_pool_k in {10, 20, 30}`, `cap=none`, plus `pool=30, cap=2`).
   - **BM25 Tokenization Parity & Differences:** Both `rank_bm25` and `bm25s` share the exact `tokenize_bm25()` output (`[a-z0-9]+`, lowercase, no extra stopword removal, no stemming). Both use Robertson IDF (`ln((N - df + 0.5) / (df + 0.5))`, `k1=1.5`, `b=0.75`) via `bm25s(..., method="robertson")` (falling back to `"lucene"` only on tiny 1–2 document test fixtures where Robertson IDF clamps non-positive). Remaining numerical differences: for very frequent terms (`df > N/2`), `bm25s` clamps negative IDF at `0.0` (`ln(1)`), whereas `rank_bm25`'s `BM25Okapi` applies an `epsilon * avg_idf` floor (`0.25 * avg_idf`); `bm25s` also stores scores in sparse `float32` vs. `rank_bm25` `float64`. Stage B reports top-10 `Overlap@10`, `Jaccard@10`, `Top-1 Exact`, and `Spearman` rank agreement alongside latency before/after.
 - **Stage C — Embedding Sweep (on Stage B Winner's Chunker & Retrieval Settings):**
-  Compares **`BAAI/bge-small-en-v1.5`** and **`sentence-transformers/all-MiniLM-L6-v2`** by default; includes **`BAAI/bge-base-en-v1.5`** only when `--include-base` is passed. Records quality metrics and index embedding throughput (`chunks/s`, `tokens/s`).
+  Compares **`BAAI/bge-small-en-v1.5`** and **`sentence-transformers/all-MiniLM-L6-v2`** by default; includes **`BAAI/bge-base-en-v1.5`** only when `--include-base` is passed. Records quality metrics and index embedding throughput (`chunks/s`, `tokens/s`). CPU times below `16 ms` (Windows timer quantum) are reported as `n/a (below timer resolution)`.
 
 ---
 

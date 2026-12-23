@@ -15,6 +15,8 @@ SUITE ?= configs/experiments/smoke_existing.yaml
 EVAL_FILE ?= eval/smoke.jsonl
 SMOKE ?=
 INCLUDE_BASE ?=
+BUILD_MISSING ?=
+RERUN_STAGE ?=
 FORCE ?=
 SPLIT ?= all
 PARAPHRASED_FILE ?=
@@ -76,7 +78,7 @@ eval-retrieve:
 	"$(VENV_PYTHON)" -m evidence_desk eval-retrieve --suite "$(SUITE)" --eval-file "$(EVAL_FILE)"
 
 run-stages:
-	"$(VENV_PYTHON)" -m evidence_desk run-stages $(if $(SMOKE),--smoke,) $(if $(INCLUDE_BASE),--include-base,)
+	"$(VENV_PYTHON)" -m evidence_desk run-stages $(if $(SMOKE),--smoke,) $(if $(INCLUDE_BASE),--include-base,) $(if $(BUILD_MISSING),--build-missing,) $(if $(RERUN_STAGE),--rerun-stage "$(RERUN_STAGE)",) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)
 
 run-final-test:
 	"$(VENV_PYTHON)" -m evidence_desk run-final-test $(if $(SMOKE),--smoke,) $(if $(FORCE),--force,) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)

@@ -250,6 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rs_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
     rs_cmd.add_argument("--eval-file", type=Path, default=None)
+    rs_cmd.add_argument("--paraphrased-file", type=Path, default=None)
     rs_cmd.add_argument("--chunking-configs-dir", type=Path, default=Path("configs/chunking"))
     rs_cmd.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
     rs_cmd.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
@@ -261,6 +262,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rs_cmd.add_argument("--smoke", action="store_true")
     rs_cmd.add_argument("--include-base", action="store_true")
+    rs_cmd.add_argument("--build-missing", action="store_true")
+    rs_cmd.add_argument(
+        "--rerun-stage",
+        type=str,
+        default=None,
+        help="Force re-running one stage (stage_a, stage_b_pre, stage_b, or stage_c).",
+    )
     rs_cmd.add_argument("--bootstrap-resamples", type=int, default=1000)
     rs_cmd.add_argument("--seed", type=int, default=42)
 
@@ -648,6 +656,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             summary = run_staged_pipeline(
                 eval_file_path=args.eval_file,
+                paraphrased_file_path=args.paraphrased_file,
                 corpus_manifest_path=corpus_cfg.corpus_manifest_path,
                 documents_path=corpus_cfg.documents_path,
                 chunking_configs_dir=args.chunking_configs_dir,
@@ -657,6 +666,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 selected_yaml_path=args.selected_yaml,
                 is_smoke=args.smoke,
                 include_base=args.include_base,
+                build_missing=args.build_missing,
+                rerun_stage=args.rerun_stage,
                 bootstrap_resamples=args.bootstrap_resamples,
                 seed=args.seed,
             )
@@ -666,27 +677,44 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         banner = "SMOKE - harness check only" if summary.is_smoke else "REAL EVAL (dev)"
         print(f"[run_id={run_id}] Staged pipeline completed [{banner}]")
+        if summary.skipped_stages:
+            print(f"  Resumed (skipped) stages: {', '.join(summary.skipped_stages)}")
+        if summary.built_indexes:
+            print(f"  Built missing indexes   : {', '.join(summary.built_indexes)}")
         print(f"Selected config saved to {summary.selected_yaml_path}:")
         print(f"  baseline : {summary.baseline_config.config_id}")
         print(f"  selected : {summary.selected_config.config_id}")
         print(f"  runner_up: {summary.runner_up_config.config_id}")
         for st_name, trace in summary.stage_traces.items():
             print(f"\n[{st_name}] Selection Rule: {trace.rule}")
-            print(f"  Peak Span-MRR : {trace.best_mrr_config_id}")
-            print(f"  Within Noise  : {', '.join(trace.within_noise_config_ids)}")
+            print(f"  Latency Tolerance: {trace.latency_tolerance_ms:.0f} ms")
+            print(f"  Peak Selectable  : {trace.best_mrr_config_id}")
+            if trace.non_selectable_config_ids:
+                print(f"  Ablation-Only    : {', '.join(trace.non_selectable_config_ids)}")
+            if trace.reranker_gate_failed_ids:
+                print(f"  Rerank Gate Fail : {', '.join(trace.reranker_gate_failed_ids)}")
+            print(f"  Within Noise     : {', '.join(trace.within_noise_config_ids)}")
+            print(f"  Latency Tied     : {', '.join(trace.latency_tied_config_ids)}")
             print(
-                f"  Selected Pick : {trace.winner_config_id} "
+                f"  Selected Pick    : {trace.winner_config_id} "
                 f"(runner-up: {trace.runner_up_config_id})"
             )
             for row in trace.rows:
                 mark = "*" if row["selected"] else " "
                 mib = row["index_bytes"] / (1024 * 1024)
+                role = "sel" if row.get("selectable", True) else "abl"
+                para_part = (
+                    f" para={row['para_span_mrr']:.4f} "
+                    f"[{row['para_ci_low']:+.4f}, {row['para_ci_high']:+.4f}]"
+                    if row.get("para_span_mrr") is not None
+                    else ""
+                )
                 print(
-                    f"  {mark} {row['config_id']}: mrr={row['span_mrr']:.4f} "
-                    f"diff={row['diff_vs_best']:+.4f} "
-                    f"[{row['ci_low']:+.4f}, {row['ci_high']:+.4f}] "
-                    f"noise={row['within_noise']} p95={row['total_p95_ms']:.2f}ms "
-                    f"size={mib:.2f}MiB"
+                    f"  {mark} [{role}] {row['config_id']}: orig={row['span_mrr']:.4f} "
+                    f"[{row['ci_low']:+.4f}, {row['ci_high']:+.4f}]{para_part} "
+                    f"noise={row['within_noise']} gate={row.get('reranker_gate_passed', True)} "
+                    f"p95={row['total_p95_ms']:.2f}ms size={mib:.2f}MiB "
+                    f"({row.get('status_reason', '')})"
                 )
         return 0
 
