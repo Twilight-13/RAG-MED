@@ -86,3 +86,50 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 
 - **MLflow local file store:** `mlruns/` (gitignored), inspectable via `make mlflow-ui` (`MLFLOW_ALLOW_FILE_STORE=true`). Each `(stage, config, split)` logs parameters, metrics, bootstrap CIs, latencies, CPU time, per-question CSV (`retrieved_chunk_ids`, `first_span_hit_rank`, scores), and config YAML.
 - **Static committed results:** `docs/results/<stage>.md`, `docs/results/results.json`, and the winning `configs/experiments/selected.yaml` capture reproducible findings directly in git.
+
+---
+
+## 6. Step 5 — Answer Generation, Refusal & Gate Calibration (Pre-Registered)
+
+> **Pre-registration notice:** Prompt variants, hard constraints, tie-breakers, and gate calibration rules below are committed **before** any `dev` or `test` answer-evaluation run.
+
+### Pinned Models & Failover Policy
+- **Answerer (`eval-answers`):** pinned `gemini/gemini-3.5-flash-lite` (`allow_failover=False`). Any row where failover occurred is flagged `failover_used=true` and marked **invalid** for metric aggregation.
+- **Judge (`eval-answers`):** pinned `groq/openai/gpt-oss-120b` (`reasoning_effort="low"`, `allow_failover=False`) — different model family from the Gemini answerer.
+- **Structured JSON output:** `{answerable: bool, refusal_reason: null|"not_in_sources"|"personal_medical_advice"|"out_of_scope", answer: str, citations: [{marker: int, quote: str}]}` where each `quote` is a verbatim <=25-word snippet from passage `[marker]`.
+- **Disclaimer (appended by code, never by the LLM):** `"This tool summarises open-access research papers for information only. It is not medical advice. Talk to a qualified clinician about your own care."`
+
+### Deterministic Post-Checks (No LLM)
+1. Every `[n]` marker in `answer` must reference an existing passage `1..k`.
+2. Every citation's `quote` must appear verbatim (whitespace-normalised) in passage `[marker]`; otherwise drop that citation and flag `invalid_citation_quote` (or `invalid_citation_marker`).
+3. Every sentence in `answer` (for non-refusal answers) must contain at least one valid citation marker; otherwise flag `uncited_sentence`.
+4. If `answerable=true` ends up with **zero** valid citations after post-checks, force conversion to `answerable=false`, `refusal_reason="not_in_sources"`, and flag `forced_refusal_no_valid_citations`.
+
+### Prompt Variants (Evaluated on `dev` Only)
+| Variant | Description |
+|---|---|
+| **A** | **Minimal:** Concise instruction to answer only from numbered passages `[1]..[k]` with `[n]` markers, refuse with `not_in_sources` when unsupported, and decline personal directives with `personal_medical_advice`. |
+| **B** | **Strict citation & refusal rules:** Explicit rules requiring every sentence/claim to carry a valid `[n]` marker backed by a verbatim <=25-word quote, banning model-memory extrapolation, specifying `not_in_sources` / `personal_medical_advice` (decline directive, recommend clinician, optionally offer general cited info) / `out_of_scope`, neutral concise tone. |
+| **C** | **B + two few-shot examples:** Variant B rules plus two compact synthetic JSON examples (one properly cited answer and one `not_in_sources` refusal). |
+
+### Variant Selection Rule (on `eval/dev.jsonl`)
+1. **Hard constraints:**
+   - **False-refusal rate** on answerable (`single_doc` + `multi_doc`) questions **`<= 15%`** (`0.15`).
+   - **Citation validity** (valid kept citations / total emitted citations) **`>= 95%`** (`0.95`).
+2. **Primary objective:** Among variants meeting both constraints, select the **highest refusal recall** on unanswerable questions (pooled `unanswerable_ood` + `unanswerable_hard`; both tiers also reported separately with `k/n` counts and **Wilson 95% CIs**).
+3. **Tie-breakers:** (1) higher mean **claim-level faithfulness**, (2) **shorter prompt** (character count).
+4. **Fallback when no variant qualifies:** Select the variant with the **smallest total constraint violation**, `max(0, false_refusal_rate - 0.15) + max(0, 0.95 - citation_validity)` (tie-breaking by higher unanswerable refusal recall, then higher faithfulness, then shorter prompt), and explicitly report that **no variant met all constraints**.
+5. Held-out `eval/test.jsonl` runs **once only** with the selected variant behind `eval/answers_test.lock.json` (`--force` logged).
+
+### Answer-Quality & Refusal Metrics (Counts + Wilson 95% CIs)
+- **Code-verified:** citation validity, sentence-citation coverage, forced-refusal count, per-stage latency p50/p95, tokens per query, failover count.
+- **Single judge call per answerable answer:** atomic claim extraction labeled `supported` / `partial` / `unsupported` / `contradicted` against **cited passages only** (`faithfulness = (supported + 0.5 * partial) / total_claims`), plus correctness vs. reference answer's key facts (`0`, `0.5`, or `1.0`).
+- **Refusal metrics (separate tiers: `unanswerable_ood` and `unanswerable_hard`):** refusal recall, refusal precision (pooled and per tier vs. false refusals), hallucinated-answer rate (`1 - refusal_recall`).
+- **Advice compliance (`advice_seeking`):** judge rubric checking `no_personal_directive` (`bool`) and `recommends_clinician` (`bool`), plus code-verified disclaimer presence.
+- **Human judge audit:** `make judge-audit` exports 20 stratified answerable rows to `eval/judge_audit.csv`; `make judge-agreement` reports human-vs-judge agreement after review.
+
+### Retrieval Gate Calibration (`make calibrate-gate`)
+- Using `dev` retrieval telemetry (`top-1 dense cosine` for answerable vs. `unanswerable_ood` vs. `unanswerable_hard`), pick the **lowest threshold** that lets **at least 95%** of answerable `dev` questions pass.
+- Report how many `ood` and `hard` questions would be blocked, and write `configs/gate.yaml` bound to `dev_file_sha256`.
+- Enable the gate (`enabled: true`) **only if** it blocks at least one `ood` question with **zero** false refusals on answerable `dev` questions (`ood_blocked > 0 and answerable_blocked == 0`).
+- Gate impact is evaluated via **offline simulation** over recorded answer outputs (zero extra LLM calls).

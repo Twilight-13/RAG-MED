@@ -9,12 +9,13 @@ An evidence-grounded RAG agent with a **pluggable corpus**.
 - All indexed medical papers are verified directly from each article's JATS XML `<permissions>` block to carry **CC BY** or **CC0** licenses only (NC, ND, SA, and unclear licenses are skipped).
 - **Attribution requirement:** Every retrieved evidence snippet and generated answer must display the paper's **author (`First Author et al.`), title, journal, year, and license (type + URL)** alongside the article URL.
 
-## Current Scope (Steps 1–4c: Ingestion, Retrieval, Eval Prep & Staged Experiments)
+## Current Scope (Steps 1–5: Ingestion, Retrieval, Eval Prep, Experiments & Cited Answers)
 
 - **Step 1 (Ingestion & Reporting):** Official-API PMC Open Access JATS XML retrieval via NCBI E-Utilities (`ESearch`, `ESummary`, `EFetch`), strict XML-level license verification, citation/boilerplate/figure/table removal, deterministic `canonical_text`, and corpus reporting ([docs/data_sources.md](docs/data_sources.md), [docs/corpus_report.md](docs/corpus_report.md)).
 - **Step 2 (Chunking & Retrieval Baseline):** Parameterised chunkers (`fixed`, `section`) under `configs/chunking/`, CPU ONNX embeddings via `fastembed` (`BAAI/bge-small-en-v1.5`), exact NumPy cosine similarity index, `rank-bm25` lexical index, and Reciprocal Rank Fusion (`k=60`) hybrid search.
 - **Step 3 (Corpus Freeze, LLM Layer & Eval Candidates):** Frozen 400-document corpus (`data/medical/corpus_manifest.json` + `assert_corpus_matches()`), OpenAI-compatible `httpx` LLM layer for Gemini AI Studio and Groq, and stratified evaluation candidate generation + human review workflow ([docs/llm_providers.md](docs/llm_providers.md), [docs/eval_protocol.md](docs/eval_protocol.md)).
 - **Step 4 / 4b / 4c (Automated Retrieval Experiments & Paraphrase-Aware Selection):** Retrieval-only evaluation harness (`hit@{1,3,5,10}` span/doc, MRR, graded nDCG@10, `multi_doc` recall@10, bootstrap 95% CIs + paired diffs, warm-model stage latencies + CPU time estimate), `fastembed` `TextCrossEncoder` reranking, Robertson-matched `bm25s` production lexical backend (with `rank_bm25` kept as Stage B ablation), `per_doc_cap`, resumable paraphrase-aware hybrid stage selection (`make run-stages` with `--build-missing` / `--rerun-stage`, `make run-final-test` with hash lock), paraphrase robustness generation (`make eval-paraphrase`), local MLflow tracking (`mlruns/`), and static reports under [docs/results/](docs/results/) ([docs/experiments.md](docs/experiments.md)).
+- **Step 5 (Cited Answers, Refusal, Gate Calibration & Answer Evaluation):** `configs/pipeline.yaml` + SMOKE-rejecting `make adopt-selected`, `src/evidence_desk/rag/` structured JSON answer generation with deterministic citation/sentence post-checks and code-appended disclaimer, `make eval-hard-check` (no-LLM `unanswerable_hard` audit), `make calibrate-gate` cosine threshold calibration, pre-registered prompt variants A/B/C (`make eval-answers`), locked one-shot test evaluation, and human judge audit (`make judge-audit`, `make judge-agreement`).
 
 ## How Retrieval Works
 
@@ -77,6 +78,7 @@ See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
    make eval-upgrade
    make eval-review-sheet
    # Edit eval/review/review.csv (`status` = keep | edit | drop), then:
+   make eval-hard-check            # no-LLM audit of kept unanswerable_hard rows
    make eval-pool
    make eval-finalize
    ```
@@ -89,5 +91,15 @@ See [docs/eval_protocol.md](docs/eval_protocol.md) for full details.
    make eval-paraphrase SPLIT=all
    make run-stages BUILD_MISSING=1 # resumable; or INCLUDE_BASE=1 / RERUN_STAGE=stage_b
    make run-final-test             # hash-locked; pass FORCE=1 only if intentionally re-running
+   make adopt-selected             # refuses any SMOKE-stamped selected.yaml
    make mlflow-ui
+   ```
+7. Calibrate cosine gate, evaluate cited answer variants A/B/C, and audit the judge:
+   ```bash
+   make calibrate-gate
+   make eval-answers SPLIT=dev VARIANT=all
+   make judge-audit
+   # Fill my_verdict in eval/judge_audit.csv, then:
+   make judge-agreement
+   make eval-answers SPLIT=test    # hash-locked; pass FORCE=1 only if intentionally re-running
    ```

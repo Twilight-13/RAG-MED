@@ -1,0 +1,27 @@
+# Production RAG pipeline configuration (Step 5)
+# Retrieval defaults can be updated from a non-SMOKE selected.yaml via `make adopt-selected`.
+retrieval:
+  chunker: "section_256"
+  index_ref: null
+  embedding_model: "BAAI/bge-small-en-v1.5"
+  mode: "hybrid"
+  bm25_backend: "bm25s"
+  reranker: null
+  per_doc_cap: null
+  top_k: 5
+  fusion_pool_k: 30
+  rerank_pool_k: 30
+  rrf_k: 60
+
+answerer:
+  role: "answerer"
+  prompt_variant: "B"
+  allow_failover: false
+  max_quote_words: 25
+
+gate:
+  enabled: false
+  threshold: 0.0
+  config_path: "configs/gate.yaml"
+
+queries_log_path: "logs/queries.jsonl"

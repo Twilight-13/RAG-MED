@@ -1,0 +1,196 @@
+"""Pure offline metrics for Step 5 answer quality, refusal tiers, Wilson CIs, and selection."""
+
+import math
+from collections.abc import Sequence
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+ClaimLabel = Literal["supported", "partial", "unsupported", "contradicted"]
+
+
+class ClaimJudgment(BaseModel):
+    """Single atomic claim extracted by the judge against cited passages only."""
+
+    claim: str
+    label: ClaimLabel
+    reason: str = ""
+
+
+def wilson_interval(k: int, n: int, *, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Return Wilson score 95% confidence interval ``(low, high)`` for proportion ``k / n``."""
+    if n <= 0:
+        return 0.0, 0.0
+    if k < 0 or k > n:
+        raise ValueError(f"Expected 0 <= k <= n, got k={k}, n={n}")
+    p = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+    low = max(0.0, center - half)
+    high = min(1.0, center + half)
+    return round(low, 4), round(high, 4)
+
+
+def format_rate_wilson(k: int, n: int) -> str:
+    """Format count, percentage, and Wilson 95% CI compactly for markdown tables."""
+    if n <= 0:
+        return "0/0 (n/a)"
+    pct = 100.0 * k / n
+    lo, hi = wilson_interval(k, n)
+    return f"{k}/{n} ({pct:.1f}%, 95% CI [{100.0 * lo:.1f}%, {100.0 * hi:.1f}%])"
+
+
+def aggregate_faithfulness(claims: Sequence[ClaimJudgment]) -> dict[str, float | int]:
+    """Aggregate atomic claim verdicts into faithfulness score and strict support rate."""
+    counts = {"supported": 0, "partial": 0, "unsupported": 0, "contradicted": 0}
+    for item in claims:
+        counts[item.label] = counts.get(item.label, 0) + 1
+    total = len(claims)
+    if total == 0:
+        return {**counts, "total": 0, "score": 0.0, "strict_rate": 0.0}
+    score = (counts["supported"] + 0.5 * counts["partial"]) / total
+    strict_rate = counts["supported"] / total
+    return {
+        **counts,
+        "total": total,
+        "score": round(score, 4),
+        "strict_rate": round(strict_rate, 4),
+    }
+
+
+def _tier_metrics(refused_k: int, unans_n: int, false_refusals: int) -> dict[str, Any]:
+    hallucinated = unans_n - refused_k
+    rec_lo, rec_hi = wilson_interval(refused_k, unans_n)
+    hal_lo, hal_hi = wilson_interval(hallucinated, unans_n)
+    prec_denom = refused_k + false_refusals
+    prec_lo, prec_hi = wilson_interval(refused_k, prec_denom)
+    return {
+        "total": unans_n,
+        "refused": refused_k,
+        "hallucinated": hallucinated,
+        "false_refusals": false_refusals,
+        "refusal_recall": round(refused_k / unans_n, 4) if unans_n > 0 else 0.0,
+        "refusal_recall_ci": [rec_lo, rec_hi],
+        "refusal_precision": round(refused_k / prec_denom, 4) if prec_denom > 0 else 0.0,
+        "refusal_precision_ci": [prec_lo, prec_hi],
+        "hallucination_rate": round(hallucinated / unans_n, 4) if unans_n > 0 else 0.0,
+        "hallucination_rate_ci": [hal_lo, hal_hi],
+    }
+
+
+def compute_refusal_metrics(outcomes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Compute false-refusal rate and refusal precision/recall/hallucination by tier.
+
+    Each row in ``outcomes`` must contain: ``type`` (str), ``subtype`` (str),
+    ``refused`` (bool, True when ``not answerable``). Invalid rows
+    (``invalid_for_eval=True``) are excluded.
+    """
+    valid = [r for r in outcomes if not r.get("invalid_for_eval", False)]
+    ans_rows = [r for r in valid if r.get("type") in {"single_doc", "multi_doc"}]
+    ood_rows = [
+        r
+        for r in valid
+        if r.get("type") == "unanswerable_adjacent" and r.get("subtype") == "unanswerable_ood"
+    ]
+    hard_rows = [
+        r
+        for r in valid
+        if r.get("type") == "unanswerable_adjacent" and r.get("subtype") == "unanswerable_hard"
+    ]
+    unans_rows = [r for r in valid if r.get("type") == "unanswerable_adjacent"]
+
+    ans_n = len(ans_rows)
+    false_ref = sum(1 for r in ans_rows if bool(r.get("refused", False)))
+    fr_lo, fr_hi = wilson_interval(false_ref, ans_n)
+
+    ood_ref = sum(1 for r in ood_rows if bool(r.get("refused", False)))
+    hard_ref = sum(1 for r in hard_rows if bool(r.get("refused", False)))
+    all_ref = sum(1 for r in unans_rows if bool(r.get("refused", False)))
+
+    return {
+        "answerable_total": ans_n,
+        "false_refusals": false_ref,
+        "false_refusal_rate": round(false_ref / ans_n, 4) if ans_n > 0 else 0.0,
+        "false_refusal_ci": [fr_lo, fr_hi],
+        "unanswerable_pooled": _tier_metrics(all_ref, len(unans_rows), false_ref),
+        "unanswerable_ood": _tier_metrics(ood_ref, len(ood_rows), false_ref),
+        "unanswerable_hard": _tier_metrics(hard_ref, len(hard_rows), false_ref),
+    }
+
+
+def select_prompt_variant(
+    variant_summaries: Sequence[dict[str, Any]],
+    *,
+    max_false_refusal_rate: float = 0.15,
+    min_citation_validity: float = 0.95,
+) -> dict[str, Any]:
+    """Select winning prompt variant per pre-registered Step 5 dev selection rule.
+
+    Each summary dict needs: ``variant``, ``false_refusal_rate``, ``citation_validity``,
+    ``unanswerable_refusal_recall``, ``faithfulness_mean``, ``prompt_chars``.
+    """
+    if not variant_summaries:
+        raise ValueError("Cannot select prompt variant from empty summaries")
+
+    annotated: list[dict[str, Any]] = []
+    for item in variant_summaries:
+        fr = float(item["false_refusal_rate"])
+        cv = float(item["citation_validity"])
+        fr_viol = max(0.0, fr - max_false_refusal_rate)
+        cv_viol = max(0.0, min_citation_validity - cv)
+        total_viol = fr_viol + cv_viol
+        qualifies = total_viol <= 1e-12
+        annotated.append(
+            {
+                **item,
+                "qualifies": qualifies,
+                "false_refusal_violation": round(fr_viol, 6),
+                "citation_validity_violation": round(cv_viol, 6),
+                "total_violation": round(total_viol, 6),
+            }
+        )
+
+    qualifying = [a for a in annotated if a["qualifies"]]
+    if qualifying:
+        winner = max(
+            qualifying,
+            key=lambda a: (
+                float(a["unanswerable_refusal_recall"]),
+                float(a["faithfulness_mean"]),
+                -int(a["prompt_chars"]),
+                a["variant"],
+            ),
+        )
+        reason = (
+            f"Qualified both constraints (false_refusal_rate <= {max_false_refusal_rate:.0%}, "
+            f"citation_validity >= {min_citation_validity:.0%}); highest unanswerable refusal "
+            "recall (tie-break: faithfulness, then shorter prompt)."
+        )
+        any_qualified = True
+    else:
+        winner = min(
+            annotated,
+            key=lambda a: (
+                float(a["total_violation"]),
+                -float(a["unanswerable_refusal_recall"]),
+                -float(a["faithfulness_mean"]),
+                int(a["prompt_chars"]),
+                a["variant"],
+            ),
+        )
+        reason = (
+            "NO variant met both constraints; selected smallest total constraint violation "
+            f"({winner['total_violation']:.4f}) (tie-break: refusal recall, faithfulness, "
+            "shorter prompt)."
+        )
+        any_qualified = False
+
+    return {
+        "selected_variant": winner["variant"],
+        "any_qualified": any_qualified,
+        "selected_violation": winner["total_violation"],
+        "reason": reason,
+        "variants": annotated,
+    }

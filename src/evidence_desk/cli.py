@@ -10,6 +10,9 @@ from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
 from evidence_desk.eval import (
+    calibrate_retrieval_gate,
+    compute_judge_agreement,
+    export_judge_audit,
     export_smoke_eval_set,
     finalize_eval_set,
     generate_eval_candidates,
@@ -17,13 +20,16 @@ from evidence_desk.eval import (
     load_experiment_suite,
     merge_export_review_csv,
     pool_eval_evidence,
+    run_answer_evaluation,
     run_experiment_suite,
     run_final_test_pipeline,
+    run_hard_check,
     run_staged_pipeline,
     upgrade_eval_candidates,
 )
 from evidence_desk.ingestion import NCBIClient, run_ingestion, write_corpus_report
 from evidence_desk.llm import LLMClient, load_llm_config
+from evidence_desk.rag import adopt_selected_config, load_pipeline_config
 from evidence_desk.retrieval import (
     DEFAULT_EMBED_MODEL,
     FastEmbedder,
@@ -200,6 +206,15 @@ def build_parser() -> argparse.ArgumentParser:
     ev_pool.add_argument("--flags-csv", type=Path, default=Path("eval/review/pool_flags.csv"))
     ev_pool.add_argument("--bypass-cache", action="store_true")
 
+    ev_hc = subparsers.add_parser(
+        "eval-hard-check",
+        help="No-LLM hybrid bm25s top-5 audit for kept unanswerable_hard rows.",
+    )
+    ev_hc.add_argument("--review-csv", type=Path, default=Path("eval/review/review.csv"))
+    ev_hc.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
+    ev_hc.add_argument("--out", type=Path, default=Path("eval/review/hard_check.md"))
+    ev_hc.add_argument("--top-k", type=int, default=5)
+
     ev_rev = subparsers.add_parser(
         "eval-review-sheet",
         help="Export eval/candidates.jsonl to eval/review/review.csv (UTF-8-SIG).",
@@ -303,6 +318,67 @@ def build_parser() -> argparse.ArgumentParser:
     para_cmd.add_argument("--eval-file", type=Path, default=None)
     para_cmd.add_argument("--out", type=Path, default=None)
     para_cmd.add_argument("--bypass-cache", action="store_true")
+
+    ad_cmd = subparsers.add_parser(
+        "adopt-selected",
+        help="Copy non-SMOKE selected.yaml retrieval config into configs/pipeline.yaml.",
+    )
+    ad_cmd.add_argument(
+        "--selected-yaml",
+        type=Path,
+        default=Path("configs/experiments/selected.yaml"),
+    )
+    ad_cmd.add_argument(
+        "--pipeline-yaml",
+        type=Path,
+        default=Path("configs/pipeline.yaml"),
+    )
+
+    cg_cmd = subparsers.add_parser(
+        "calibrate-gate",
+        help="Calibrate retrieval cosine gate threshold from dev telemetry.",
+    )
+    cg_cmd.add_argument("--eval-file", type=Path, default=Path("eval/dev.jsonl"))
+    cg_cmd.add_argument("--pipeline-config", type=Path, default=Path("configs/pipeline.yaml"))
+    cg_cmd.add_argument("--out", type=Path, default=Path("configs/gate.yaml"))
+    cg_cmd.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
+    cg_cmd.add_argument("--min-pass-rate", type=float, default=0.95)
+
+    ea_cmd = subparsers.add_parser(
+        "eval-answers",
+        help="Evaluate RAG answer quality and refusal across prompt variants.",
+    )
+    ea_cmd.add_argument("--split", choices=["dev", "test"], default="dev")
+    ea_cmd.add_argument("--variant", choices=["A", "B", "C", "all"], default=None)
+    ea_cmd.add_argument("--eval-file", type=Path, default=None)
+    ea_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ea_cmd.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
+    ea_cmd.add_argument("--pipeline-config", type=Path, default=Path("configs/pipeline.yaml"))
+    ea_cmd.add_argument("--gate-config", type=Path, default=Path("configs/gate.yaml"))
+    ea_cmd.add_argument("--index-base-dir", type=Path, default=Path("data/indexes"))
+    ea_cmd.add_argument("--state-dir", type=Path, default=Path("data/cache/eval"))
+    ea_cmd.add_argument("--mlruns-dir", type=Path, default=Path("mlruns"))
+    ea_cmd.add_argument("--out-dir", type=Path, default=Path("docs/results"))
+    ea_cmd.add_argument("--lock-file", type=Path, default=Path("eval/answers_test.lock.json"))
+    ea_cmd.add_argument("--force", action="store_true")
+    ea_cmd.add_argument("--bypass-cache", action="store_true")
+
+    ja_cmd = subparsers.add_parser(
+        "judge-audit",
+        help="Export 20 stratified answerable rows to eval/judge_audit.csv.",
+    )
+    ja_cmd.add_argument(
+        "--state-jsonl", type=Path, default=Path("data/cache/eval/answers_dev_B.jsonl")
+    )
+    ja_cmd.add_argument("--out", type=Path, default=Path("eval/judge_audit.csv"))
+    ja_cmd.add_argument("--sample-size", type=int, default=20)
+    ja_cmd.add_argument("--seed", type=int, default=42)
+
+    jagr_cmd = subparsers.add_parser(
+        "judge-agreement",
+        help="Compute human-vs-judge agreement from filled eval/judge_audit.csv.",
+    )
+    jagr_cmd.add_argument("--audit-csv", type=Path, default=Path("eval/judge_audit.csv"))
 
     ml_ui = subparsers.add_parser(
         "mlflow-ui",
@@ -570,6 +646,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "eval-hard-check":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        hc_summary = run_hard_check(
+            review_csv_path=args.review_csv,
+            index_dir=args.index,
+            out_path=args.out,
+            top_k=args.top_k,
+        )
+        print(
+            f"[run_id={run_id}] Hard check wrote {hc_summary.output_path} | "
+            f"checked={hc_summary.questions_checked} "
+            f"questions_flagged={hc_summary.questions_with_possible_answer} "
+            f"possible_answer_hits={hc_summary.possible_answer_hits}"
+        )
+        return 0
+
     if args.command == "eval-review-sheet":
         log_settings = LogSettings()
         run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
@@ -797,6 +890,117 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if p_summary.stopped_due_to_budget:
                     print(f"  stop_reason={p_summary.stop_reason}")
                     break
+        return 0
+
+    if args.command == "adopt-selected":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            updated = adopt_selected_config(
+                selected_yaml_path=args.selected_yaml,
+                pipeline_yaml_path=args.pipeline_yaml,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"[run_id={run_id}] Adopted retrieval settings into {args.pipeline_yaml}: "
+            f"chunker={updated.retrieval.chunker} mode={updated.retrieval.mode} "
+            f"bm25={updated.retrieval.bm25_backend} model={updated.retrieval.embedding_model}"
+        )
+        return 0
+
+    if args.command == "calibrate-gate":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            summary = calibrate_retrieval_gate(
+                eval_file_path=args.eval_file,
+                pipeline_config_path=args.pipeline_config,
+                out_path=args.out,
+                index_base_dir=args.index_base_dir,
+                min_pass_rate=args.min_pass_rate,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"[run_id={run_id}] Wrote gate config {args.out} | threshold={summary['threshold']} "
+            f"enabled={summary['enabled']} ans_passed={summary['answerable_passed']}/"
+            f"{summary['answerable_total']} ood_blocked={summary['ood_blocked']}/"
+            f"{summary['ood_total']} hard_blocked={summary['hard_blocked']}/{summary['hard_total']}"
+        )
+        return 0
+
+    if args.command == "eval-answers":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        llm_cfg = load_llm_config(args.llm_config)
+        if args.variant == "all":
+            variants_list = ["A", "B", "C"]
+        elif args.variant is not None:
+            variants_list = [args.variant]
+        elif args.split == "dev":
+            variants_list = ["A", "B", "C"]
+        else:
+            variants_list = [load_pipeline_config(args.pipeline_config).answerer.prompt_variant]
+
+        with LLMClient(llm_cfg) as llm_client:
+            try:
+                res = run_answer_evaluation(
+                    split=args.split,
+                    variants=variants_list,  # type: ignore[arg-type]
+                    llm_client=llm_client,
+                    eval_file_path=args.eval_file,
+                    pipeline_config_path=args.pipeline_config,
+                    gate_config_path=args.gate_config,
+                    corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                    documents_path=corpus_cfg.documents_path,
+                    index_base_dir=args.index_base_dir,
+                    state_dir=args.state_dir,
+                    mlruns_dir=args.mlruns_dir,
+                    out_results_dir=args.out_dir,
+                    lock_file_path=args.lock_file,
+                    force=args.force,
+                    bypass_cache=args.bypass_cache,
+                )
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+                return 2
+        print(
+            f"[run_id={run_id}] Answer eval ({res.split}) done | "
+            f"variants={res.variants_evaluated} selected={res.selected_variant} "
+            f"qualified={res.any_qualified} stopped={res.stopped_due_to_budget} "
+            f"report={res.report_md_path}"
+        )
+        return 0
+
+    if args.command == "judge-audit":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            out_path = export_judge_audit(
+                state_jsonl_path=args.state_jsonl,
+                out_csv_path=args.out,
+                sample_size=args.sample_size,
+                seed=args.seed,
+            )
+        except FileNotFoundError as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(f"[run_id={run_id}] Exported judge audit CSV to {out_path}")
+        return 0
+
+    if args.command == "judge-agreement":
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            agr = compute_judge_agreement(args.audit_csv)
+        except FileNotFoundError as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(f"[run_id={run_id}] Judge agreement ({agr['audit_csv_path']}): {agr['formatted']}")
         return 0
 
     if args.command == "mlflow-ui":

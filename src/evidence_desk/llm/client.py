@@ -65,6 +65,37 @@ class LLMResponse(BaseModel):
     error: str | None = None
 
 
+def _normalize_strict_schema(node: Any) -> Any:
+    """Ensure every object node has additionalProperties=False and all properties required."""
+    if isinstance(node, list):
+        return [_normalize_strict_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "default":
+            continue
+        out[k] = _normalize_strict_schema(v)
+    if out.get("type") == "object" and isinstance(out.get("properties"), dict):
+        out["additionalProperties"] = False
+        out["required"] = list(out["properties"].keys())
+    return out
+
+
+def _build_json_schema_response_format(schema_model: type[BaseModel]) -> dict[str, Any]:
+    """Build OpenAI-compatible strict json_schema response_format (Gemini & Groq)."""
+    raw_schema = schema_model.model_json_schema()
+    strict_schema = _normalize_strict_schema(raw_schema)
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_model.__name__,
+            "strict": True,
+            "schema": strict_schema,
+        },
+    }
+
+
 def _strip_json_fences(text: str) -> str:
     stripped = text.strip()
     match = _FENCE_RE.match(stripped)
@@ -644,6 +675,7 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> tuple[T, LLMResponse]:
         """Request JSON matching a Pydantic schema, retrying once with a repair prompt."""
+        resp_fmt = _build_json_schema_response_format(schema_model)
         return self._validate_or_repair_json(
             role,
             messages,
@@ -654,7 +686,7 @@ class LLMClient:
                 allow_failover=allow_failover,
                 bypass_cache=bypass_cache,
                 stop_on_token_budget=stop_on_token_budget,
-                response_format={"type": "json_object"},
+                response_format=resp_fmt,
                 temperature=temp,
                 max_tokens=max_tokens,
             ),
@@ -673,6 +705,7 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> tuple[T, LLMResponse]:
         """Request JSON matching a schema against one explicit pinned ModelTarget."""
+        resp_fmt = _build_json_schema_response_format(schema_model)
         return self._validate_or_repair_json(
             role,
             messages,
@@ -682,7 +715,7 @@ class LLMClient:
                 target,
                 msgs,
                 bypass_cache=bypass_cache,
-                response_format={"type": "json_object"},
+                response_format=resp_fmt,
                 temperature=temp,
                 max_tokens=max_tokens,
             ),

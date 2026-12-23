@@ -19,9 +19,10 @@ BUILD_MISSING ?=
 RERUN_STAGE ?=
 FORCE ?=
 SPLIT ?= all
+VARIANT ?=
 PARAPHRASED_FILE ?=
 
-.PHONY: install lint test ingest-sample ingest-full corpus-report build-index build-all-indexes search llm-usage eval-generate eval-upgrade eval-pool eval-review-sheet eval-finalize eval-smoke-export eval-retrieve run-stages run-final-test eval-paraphrase mlflow-ui
+.PHONY: install lint test ingest-sample ingest-full corpus-report build-index build-all-indexes search llm-usage eval-generate eval-upgrade eval-hard-check eval-pool eval-review-sheet eval-finalize eval-smoke-export eval-retrieve run-stages run-final-test eval-paraphrase adopt-selected calibrate-gate eval-answers judge-audit judge-agreement mlflow-ui
 
 install:
 	$(SYS_PYTHON) -c "import pathlib, venv; pathlib.Path('.venv').exists() or venv.create('.venv', with_pip=True)"
@@ -62,6 +63,9 @@ eval-generate:
 eval-upgrade:
 	"$(VENV_PYTHON)" -m evidence_desk eval-upgrade
 
+eval-hard-check:
+	"$(VENV_PYTHON)" -m evidence_desk eval-hard-check
+
 eval-pool:
 	"$(VENV_PYTHON)" -m evidence_desk eval-pool
 
@@ -85,6 +89,21 @@ run-final-test:
 
 eval-paraphrase:
 	"$(VENV_PYTHON)" -m evidence_desk eval-paraphrase --split "$(SPLIT)"
+
+adopt-selected:
+	"$(VENV_PYTHON)" -m evidence_desk adopt-selected
+
+calibrate-gate:
+	"$(VENV_PYTHON)" -m evidence_desk calibrate-gate
+
+eval-answers:
+	"$(VENV_PYTHON)" -m evidence_desk eval-answers --split "$(SPLIT)" $(if $(VARIANT),--variant "$(VARIANT)",) $(if $(FORCE),--force,)
+
+judge-audit:
+	"$(VENV_PYTHON)" -m evidence_desk judge-audit
+
+judge-agreement:
+	"$(VENV_PYTHON)" -m evidence_desk judge-agreement
 
 mlflow-ui:
 	"$(VENV_PYTHON)" -m evidence_desk mlflow-ui
