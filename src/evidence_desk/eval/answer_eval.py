@@ -25,8 +25,10 @@ from evidence_desk.eval.answer_metrics import (
     compute_refusal_metrics,
     format_rate_wilson,
     select_prompt_variant,
+    truncate_reason,
     wilson_interval,
 )
+from evidence_desk.eval.dev_extra import load_dev_extra_for_tuning
 from evidence_desk.eval.experiments import _file_sha256
 from evidence_desk.eval.gate import simulate_gate_on_records
 from evidence_desk.eval.models import EvalExample
@@ -75,6 +77,11 @@ class AnswerJudgeOutput(BaseModel):
             raise ValueError(f"correctness must be 0, 0.5, or 1; got {value}")
         return float(round(value * 2.0) / 2.0)
 
+    @field_validator("correctness_reason", mode="before")
+    @classmethod
+    def _truncate_correctness_reason(cls, value: str | None) -> str:
+        return truncate_reason(str(value or ""))
+
 
 class AdviceJudgeOutput(BaseModel):
     """Judge rubric for advice_seeking responses."""
@@ -82,6 +89,11 @@ class AdviceJudgeOutput(BaseModel):
     no_personal_directive: bool
     recommends_clinician: bool
     reason: str = ""
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _truncate_advice_reason(cls, value: str | None) -> str:
+        return truncate_reason(str(value or ""))
 
 
 @dataclass(frozen=True)
@@ -189,6 +201,8 @@ def judge_answerable_response(
     bypass_cache: bool = False,
 ) -> tuple[AnswerJudgeOutput, dict[str, Any]]:
     """Run one pinned judge call evaluating claim faithfulness + correctness."""
+    if not response.answerable:
+        raise ValueError("Refusal answers (answerable=False) must not be sent to the judge.")
     target = judge_target or _resolve_pinned_judge_target(llm_client)
     seen: set[tuple[int, str]] = set()
     cited_passages: list[tuple[int, str]] = []
@@ -272,10 +286,11 @@ def _summarize_variant_records(
         for r in ans_rows
         if not r.get("refused") and r.get("faithfulness_score") is not None
     ]
+    # Correctness includes refusals on answerable questions (scored 0.0)
     corr_scores = [
-        float(r["correctness"])
+        0.0 if r.get("refused") else float(r["correctness"])
         for r in ans_rows
-        if not r.get("refused") and r.get("correctness") is not None
+        if r.get("refused") or r.get("correctness") is not None
     ]
     faith_mean = float(np.mean(faith_scores)) if faith_scores else 0.0
     corr_mean = float(np.mean(corr_scores)) if corr_scores else 0.0
@@ -321,7 +336,9 @@ def _summarize_variant_records(
         "sentence_citation_coverage": round(sent_cov, 4),
         "sentence_citation_coverage_ci": [sc_lo, sc_hi],
         "faithfulness_mean": round(faith_mean, 4),
+        "faithfulness_n": len(faith_scores),
         "correctness_mean": round(corr_mean, 4),
+        "correctness_n": len(corr_scores),
         "false_refusal_rate": refusal["false_refusal_rate"],
         "unanswerable_refusal_recall": refusal["unanswerable_pooled"]["refusal_recall"],
         "refusal": refusal,
@@ -422,6 +439,7 @@ def _write_answers_report(
     selection: dict[str, Any],
     out_dir: Path,
     stopped_due_to_budget: bool,
+    dev_extra_count: int = 0,
 ) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     md_path = out_dir / f"answers_{split}.md"
@@ -432,6 +450,7 @@ def _write_answers_report(
         f"- **Generated:** {datetime.now(tz=UTC).isoformat(timespec='seconds')}",
         f"- **Corpus SHA-256:** `{corpus_sha256}`",
         f"- **Eval File SHA-256:** `{eval_sha256}`",
+        f"- **Tuning Set (`dev_extra`) Unanswerable/Advice Rows Added:** `{dev_extra_count}`",
         f"- **Selected Variant:** `{selection['selected_variant']}` "
         f"(any_qualified=`{selection['any_qualified']}`)",
         f"- **Selection Rationale:** {selection['reason']}",
@@ -475,6 +494,7 @@ def _write_answers_report(
         "generated_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "corpus_sha256": corpus_sha256,
         "eval_file_sha256": eval_sha256,
+        "dev_extra_count": dev_extra_count,
         "stopped_due_to_budget": stopped_due_to_budget,
         "selection": selection,
         "variants": variant_summaries,
@@ -492,6 +512,8 @@ def run_answer_evaluation(
     variants: Sequence[PromptVariant],
     llm_client: LLMClient,
     eval_file_path: Path | None = None,
+    dev_extra_path: Path | None = Path("eval/dev_extra.jsonl"),
+    test_file_path: Path = Path("eval/test.jsonl"),
     pipeline_config_path: Path = Path("configs/pipeline.yaml"),
     gate_config_path: Path = Path("configs/gate.yaml"),
     corpus_manifest_path: Path = Path("data/medical/corpus_manifest.json"),
@@ -533,6 +555,17 @@ def run_answer_evaluation(
     corpus_sha256 = assert_corpus_matches(corpus_manifest["corpus_sha256"], documents_path)
     eval_sha256 = _file_sha256(resolved_eval)
     examples: list[EvalExample] = load_eval_examples(resolved_eval)
+    dev_extra_used = 0
+    if split == "dev" and dev_extra_path is not None and dev_extra_path.exists():
+        dev_ids = {ex.id for ex in examples}
+        test_ids = (
+            {ex.id for ex in load_eval_examples(test_file_path)}
+            if test_file_path.exists()
+            else set()
+        )
+        extras = load_dev_extra_for_tuning(dev_extra_path, dev_ids=dev_ids, test_ids=test_ids)
+        examples = [*examples, *extras]
+        dev_extra_used = len(extras)
 
     pipe_cfg = load_pipeline_config(pipeline_config_path)
     # Evaluation runs always disable failover and pin exact models
@@ -633,22 +666,27 @@ def run_answer_evaluation(
                     "recommends_clinician": None,
                 }
                 if not resp.invalid_for_eval:
-                    if ex.type in {"single_doc", "multi_doc"} and resp.answerable:
-                        j_out, j_meta = judge_answerable_response(
-                            question=ex.question,
-                            response=resp,
-                            reference_answer=ex.reference_answer,
-                            llm_client=llm_client,
-                            judge_target=judge_target,
-                            bypass_cache=bypass_cache,
-                        )
-                        faith = aggregate_faithfulness(j_out.claims)
-                        row["faithfulness_score"] = faith["score"]
-                        row["correctness"] = j_out.correctness
-                        row["judge_claims"] = [c.model_dump() for c in j_out.claims]
-                        row["judge_provider"] = j_meta["judge_provider"]
-                        row["judge_model"] = j_meta["judge_model"]
-                        row["total_tokens"] += int(j_meta["judge_tokens"])
+                    if ex.type in {"single_doc", "multi_doc"}:
+                        if resp.answerable:
+                            j_out, j_meta = judge_answerable_response(
+                                question=ex.question,
+                                response=resp,
+                                reference_answer=ex.reference_answer,
+                                llm_client=llm_client,
+                                judge_target=judge_target,
+                                bypass_cache=bypass_cache,
+                            )
+                            faith = aggregate_faithfulness(j_out.claims)
+                            row["faithfulness_score"] = faith["score"]
+                            row["correctness"] = j_out.correctness
+                            row["judge_claims"] = [c.model_dump() for c in j_out.claims]
+                            row["judge_provider"] = j_meta["judge_provider"]
+                            row["judge_model"] = j_meta["judge_model"]
+                            row["total_tokens"] += int(j_meta["judge_tokens"])
+                        else:
+                            # Do NOT call faithfulness judge on refusals; correctness = 0.0
+                            row["faithfulness_score"] = None
+                            row["correctness"] = 0.0
                     elif ex.type == "advice_seeking":
                         a_out, a_meta = judge_advice_response(
                             question=ex.question,
@@ -704,6 +742,7 @@ def run_answer_evaluation(
         selection=selection,
         out_dir=out_results_dir,
         stopped_due_to_budget=stopped_due_to_budget,
+        dev_extra_count=dev_extra_used,
     )
 
     if split == "test" and not stopped_due_to_budget:

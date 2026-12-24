@@ -89,17 +89,28 @@ class VerificationResult:
         self.sentence_citation_coverage = sentence_citation_coverage
 
 
+def truncate_display_quote(quote: str, max_words: int = 25) -> str:
+    """Truncate a verified quote for display at ``max_words`` plus an ellipsis."""
+    words = quote.split()
+    if len(words) <= max_words:
+        return quote
+    return " ".join(words[:max_words]) + "…"
+
+
 def verify_and_finalize_answer(
     llm_output: LLMAnswerOutput,
     chunks: Sequence[ChunkRecord],
     *,
-    max_quote_words: int = 25,
+    min_quote_words: int = 4,
+    max_quote_words: int = 80,
+    display_quote_words: int = 25,
 ) -> VerificationResult:
     """Apply deterministic checks (a)-(d) and append DISCLAIMER in code.
 
     (a) Every [n] marker refers to an existing passage 1..k.
-    (b) Every citation quote appears verbatim (whitespace-normalised) in its passage;
-        otherwise drop that citation and flag it.
+    (b) Every citation quote appears verbatim (whitespace-normalised) in its passage
+        with 4 to 80 words; otherwise drop that citation and flag it. Verified quotes
+        also carry ``quote_display`` truncated to 25 words plus an ellipsis.
     (c) Every sentence of an answerable answer has >= 1 valid citation marker,
         otherwise flag ``uncited_sentence``.
     (d) ``answerable=True`` with zero valid citations is converted to ``not_in_sources``.
@@ -129,14 +140,19 @@ def verify_and_finalize_answer(
             if "invalid_citation_quote" not in flags:
                 flags.append("invalid_citation_quote")
             continue
-        word_count = len(norm_quote.split())
-        if word_count > max_quote_words and "quote_over_25_words" not in flags:
-            flags.append("quote_over_25_words")
-
         norm_passage = normalize_ws(chunk.text)
         if norm_quote not in norm_passage:
             if "invalid_citation_quote" not in flags:
                 flags.append("invalid_citation_quote")
+            continue
+        word_count = len(norm_quote.split())
+        if word_count < min_quote_words:
+            if "quote_too_short" not in flags:
+                flags.append("quote_too_short")
+            continue
+        if word_count > max_quote_words:
+            if "quote_over_80_words" not in flags:
+                flags.append("quote_over_80_words")
             continue
 
         dedupe_key = (cit.marker, norm_quote)
@@ -148,6 +164,7 @@ def verify_and_finalize_answer(
             ValidCitation(
                 marker=cit.marker,
                 quote=norm_quote,
+                quote_display=truncate_display_quote(norm_quote, max_words=display_quote_words),
                 chunk_id=chunk.chunk_id,
                 pmcid=chunk.pmcid,
                 heading_path=chunk.heading_path,

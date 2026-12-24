@@ -35,6 +35,7 @@ class ValidCitation(BaseModel):
 
     marker: int = Field(ge=1)
     quote: str
+    quote_display: str = ""
     chunk_id: str
     pmcid: str
     heading_path: str

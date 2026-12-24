@@ -174,6 +174,8 @@ class ConfigEvalResult:
     per_query_rows: list[dict[str, Any]] = field(default_factory=list)
     bm25_rankings: list[list[str]] = field(default_factory=list)
     non_answerable_cosines: list[float] = field(default_factory=list)
+    extra_spans_yes: int = 0
+    extra_spans_partial: int = 0
     mlflow_run_id: str | None = None
 
 
@@ -245,6 +247,8 @@ def evaluate_retrieval_config(
     per_query_rows: list[dict[str, Any]] = []
     bm25_rankings: list[list[str]] = []
     non_answerable_cosines: list[float] = []
+    extra_spans_yes = 0
+    extra_spans_partial = 0
 
     for ex in examples:
         if ex.corpus_sha256 != corpus_sha256:
@@ -252,6 +256,11 @@ def evaluate_retrieval_config(
                 f"Eval example {ex.id} corpus_sha256 mismatch with frozen corpus manifest"
             )
         is_answerable = ex.type in {"single_doc", "multi_doc"}
+        if is_answerable:
+            extra_spans_yes += sum(1 for sp in ex.extra_gold_spans if sp.pool_label == "yes")
+            extra_spans_partial += sum(
+                1 for sp in ex.extra_gold_spans if sp.pool_label == "partial"
+            )
         search_res = loaded.search(
             ex.question,
             top_k=config.top_k,
@@ -423,6 +432,8 @@ def evaluate_retrieval_config(
         per_query_rows=per_query_rows,
         bm25_rankings=bm25_rankings,
         non_answerable_cosines=non_answerable_cosines,
+        extra_spans_yes=extra_spans_yes,
+        extra_spans_partial=extra_spans_partial,
     )
 
 
@@ -1043,7 +1054,9 @@ def write_stage_reports(
             f"- **Paraphrased Eval SHA-256:** `{para_sha or 'n/a'}`",
             f"- **Baseline Config:** `{baseline_config_id}`",
             f"- **Answerable Queries:** `{len(sample_res.answerable_metrics)}` | "
-            f"**Non-Answerable/Advice Queries:** `{non_ans_count}`",
+            f"**Non-Answerable/Advice Queries:** `{non_ans_count}` | "
+            f"**Pooled Extra Spans (`yes` / `partial`):** "
+            f"`{sample_res.extra_spans_yes}` / `{sample_res.extra_spans_partial}`",
             f"- **Latency Tie Tolerance:** `{trace.latency_tolerance_ms:.0f} ms`",
             f"- **Selection Rule:** {trace.rule}",
             f"- **Peak Selectable Config (Mean Span MRR):** `{trace.best_mrr_config_id}`",

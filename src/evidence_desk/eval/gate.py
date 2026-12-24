@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from evidence_desk.eval.dev_extra import load_dev_extra_for_tuning
 from evidence_desk.eval.experiments import _file_sha256
 from evidence_desk.eval.smoke import load_eval_examples
 from evidence_desk.rag.config import PipelineConfig, load_pipeline_config
@@ -40,6 +41,8 @@ def compute_gate_calibration_summary(
     hard_cosines: Sequence[float],
     min_pass_rate: float = 0.95,
     dev_file_sha256: str = "",
+    dev_extra_file_sha256: str = "",
+    dev_extra_count: int = 0,
 ) -> dict[str, Any]:
     """Compute threshold, pass/block counts by tier, and enable decision."""
     threshold = choose_gate_threshold(answerable_cosines, min_pass_rate=min_pass_rate)
@@ -56,6 +59,8 @@ def compute_gate_calibration_summary(
     return {
         "generated_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "dev_file_sha256": dev_file_sha256,
+        "dev_extra_file_sha256": dev_extra_file_sha256,
+        "dev_extra_count": dev_extra_count,
         "min_answerable_pass_rate": min_pass_rate,
         "threshold": threshold,
         "enabled": enabled,
@@ -77,6 +82,8 @@ def compute_gate_calibration_summary(
 def calibrate_retrieval_gate(
     *,
     eval_file_path: Path = Path("eval/dev.jsonl"),
+    dev_extra_path: Path | None = Path("eval/dev_extra.jsonl"),
+    test_file_path: Path = Path("eval/test.jsonl"),
     pipeline_config_path: Path = Path("configs/pipeline.yaml"),
     out_path: Path = Path("configs/gate.yaml"),
     index_base_dir: Path = Path("data/indexes"),
@@ -101,6 +108,19 @@ def calibrate_retrieval_gate(
         need_dense_for_telemetry=True,
     )
     examples = load_eval_examples(eval_file_path)
+    dev_extra_sha = ""
+    dev_extra_count = 0
+    if dev_extra_path is not None and dev_extra_path.exists():
+        dev_ids = {ex.id for ex in examples}
+        test_ids = (
+            {ex.id for ex in load_eval_examples(test_file_path)}
+            if test_file_path.exists()
+            else set()
+        )
+        extras = load_dev_extra_for_tuning(dev_extra_path, dev_ids=dev_ids, test_ids=test_ids)
+        examples = [*examples, *extras]
+        dev_extra_sha = _file_sha256(dev_extra_path)
+        dev_extra_count = len(extras)
     ans_cos: list[float] = []
     ood_cos: list[float] = []
     hard_cos: list[float] = []
@@ -132,6 +152,8 @@ def calibrate_retrieval_gate(
         hard_cosines=hard_cos,
         min_pass_rate=min_pass_rate,
         dev_file_sha256=_file_sha256(eval_file_path),
+        dev_extra_file_sha256=dev_extra_sha,
+        dev_extra_count=dev_extra_count,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".yaml.tmp")

@@ -38,7 +38,9 @@ class PipelineAnswererConfig(BaseModel):
     role: Literal["answerer"] = "answerer"
     prompt_variant: PromptVariant = "B"
     allow_failover: bool = False
-    max_quote_words: int = Field(default=25, ge=5)
+    min_quote_words: int = Field(default=4, ge=1)
+    max_quote_words: int = Field(default=80, ge=10)
+    display_quote_words: int = Field(default=25, ge=5)
 
 
 class PipelineGateConfig(BaseModel):

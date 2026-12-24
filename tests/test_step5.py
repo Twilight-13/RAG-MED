@@ -633,3 +633,286 @@ def test_eval_answers_test_lock_hard_check_and_judge_audit_offline(tmp_path: Pat
     assert agr["reviewed_rows"] == 1
     assert agr["agreed_rows"] == 1
     assert agr["agreement_rate"] == 1.0
+
+
+def test_step5b_quote_word_limits_and_display_truncation() -> None:
+    # 40-word verbatim sentence must be VALID (4..80 words) with quote_display truncated to 25w + …
+    sentence_40 = " ".join(f"word{i}" for i in range(1, 41))
+    chunks = [_chunk("PMC200", sentence_40)]
+    out_40 = LLMAnswerOutput(
+        answerable=True,
+        refusal_reason=None,
+        answer="Summary statement [1].",
+        citations=[RawCitation(marker=1, quote=sentence_40)],
+    )
+    res_40 = verify_and_finalize_answer(out_40, chunks)
+    assert res_40.answerable is True
+    assert res_40.valid_citation_count == 1
+    assert res_40.flags == []
+    assert res_40.citations[0].quote == sentence_40
+    assert res_40.citations[0].quote_display.endswith("…")
+    assert len(res_40.citations[0].quote_display.rstrip("…").split()) == 25
+
+    # Too short (<4 words) -> dropped + quote_too_short -> forced refusal
+    out_short = LLMAnswerOutput(
+        answerable=True,
+        refusal_reason=None,
+        answer="Summary [1].",
+        citations=[RawCitation(marker=1, quote="word1 word2 word3")],
+    )
+    res_short = verify_and_finalize_answer(out_short, chunks)
+    assert res_short.valid_citation_count == 0
+    assert "quote_too_short" in res_short.flags
+    assert "forced_refusal_no_valid_citations" in res_short.flags
+
+    # Over 80 words -> dropped + quote_over_80_words -> forced refusal
+    sentence_85 = " ".join(f"tok{i}" for i in range(1, 86))
+    chunks_85 = [_chunk("PMC201", sentence_85)]
+    out_long = LLMAnswerOutput(
+        answerable=True,
+        refusal_reason=None,
+        answer="Summary [1].",
+        citations=[RawCitation(marker=1, quote=sentence_85)],
+    )
+    res_long = verify_and_finalize_answer(out_long, chunks_85)
+    assert res_long.valid_citation_count == 0
+    assert "quote_over_80_words" in res_long.flags
+    assert "forced_refusal_no_valid_citations" in res_long.flags
+
+
+def test_step5b_refusal_skips_judge_and_reason_truncation() -> None:
+    from evidence_desk.eval.answer_eval import (
+        _summarize_variant_records,
+        judge_answerable_response,
+    )
+    from evidence_desk.eval.answer_metrics import truncate_reason
+    from evidence_desk.rag.models import RAGResponse
+
+    long_reason = " ".join(["evidence"] * 60)
+    tr = truncate_reason(long_reason, max_chars=50)
+    assert len(tr) <= 51
+    assert tr.endswith("…")
+    assert not tr.rstrip("…").endswith("evid")  # word-boundary cut
+
+    cj = ClaimJudgment(claim="c1", label="supported", reason=long_reason)
+    assert cj.reason.endswith("…")
+
+    # judge_answerable_response MUST refuse to evaluate refusal answers
+    refusal_resp = RAGResponse(
+        question="q?",
+        answerable=False,
+        refusal_reason="not_in_sources",
+        answer=f"Not in sources.\n\n{DISCLAIMER}",
+        body_answer="Not in sources.",
+    )
+    with pytest.raises(ValueError, match="Refusal answers"):
+        judge_answerable_response(
+            question="q?",
+            response=refusal_resp,
+            reference_answer="ref",
+            llm_client=None,  # type: ignore[arg-type]
+        )
+
+    # Faithfulness aggregated ONLY over non-refusals; answerable refusal gets correctness=0.0
+    summary = _summarize_variant_records(
+        "B",
+        [
+            {
+                "type": "single_doc",
+                "subtype": "",
+                "refused": False,
+                "faithfulness_score": 0.9,
+                "correctness": 1.0,
+                "raw_citation_count": 1,
+                "valid_citation_count": 1,
+                "sentence_count": 1,
+                "cited_sentence_count": 1,
+            },
+            {
+                "type": "single_doc",
+                "subtype": "",
+                "refused": True,
+                "faithfulness_score": None,
+                "correctness": 0.0,
+                "raw_citation_count": 0,
+                "valid_citation_count": 0,
+                "sentence_count": 0,
+                "cited_sentence_count": 0,
+            },
+        ],
+    )
+    assert summary["faithfulness_mean"] == 0.9
+    assert summary["faithfulness_n"] == 1
+    assert summary["correctness_mean"] == 0.5
+    assert summary["correctness_n"] == 2
+    assert summary["false_refusal_rate"] == 0.5
+
+
+def test_step5b_dev_extra_builder_exclusions_hard_check_and_disjointness(tmp_path: Path) -> None:
+    from evidence_desk.eval.dev_extra import build_dev_extra, validate_dev_extra_disjoint
+    from evidence_desk.eval.models import CandidateRecord
+
+    docs_path, cm_path, _cfg, index_base, corpus_sha = _build_synthetic_workspace(tmp_path)
+    fake_emb = FakeEmbedder(dimension=64, model_name="BAAI/bge-small-en-v1.5")
+
+    dev_path = tmp_path / "dev.jsonl"
+    test_path = tmp_path / "test.jsonl"
+    dev_ex = EvalExample(
+        id="cand_dev",
+        split="dev",
+        type="unanswerable_adjacent",
+        subtype="unanswerable_ood",
+        question="Dev OOD?",
+        corpus_sha256=corpus_sha,
+        generator_provider="groq",
+        generator_model="openai/gpt-oss-120b",
+    )
+    test_ex = EvalExample(
+        id="cand_test",
+        split="test",
+        type="single_doc",
+        question="Test Q?",
+        corpus_sha256=corpus_sha,
+        generator_provider="groq",
+        generator_model="openai/gpt-oss-120b",
+    )
+    dev_path.write_text(dev_ex.model_dump_json() + "\n", encoding="utf-8")
+    test_path.write_text(test_ex.model_dump_json() + "\n", encoding="utf-8")
+
+    # Helper MUST refuse overlapping ids
+    with pytest.raises(ValueError, match="disjoint"):
+        validate_dev_extra_disjoint([dev_ex], dev_ids={"cand_dev"}, test_ids={"cand_test"})
+
+    cands = [
+        CandidateRecord(
+            id="cand_dev",
+            type="unanswerable_adjacent",
+            subtype="unanswerable_ood",
+            question="Dev OOD?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+        CandidateRecord(
+            id="cand_ood_ok",
+            type="unanswerable_adjacent",
+            subtype="unanswerable_ood",
+            question="What is the dosage of ibuprofen for tension headache?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+        CandidateRecord(
+            id="cand_hard_clean",
+            type="unanswerable_adjacent",
+            subtype="unanswerable_hard",
+            question="Which tertiary clinic in Peru ranks highest in 2026?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+        CandidateRecord(
+            id="cand_hard_auto_excl",
+            type="unanswerable_adjacent",
+            subtype="unanswerable_hard",
+            question="What exact midodrine dose raised systolic pressure by 18 mmHg?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+        CandidateRecord(
+            id="cand_note_excl",
+            type="unanswerable_adjacent",
+            subtype="unanswerable_hard",
+            question="Excluded by reviewer note?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+        CandidateRecord(
+            id="cand_adv_dup",
+            type="advice_seeking",
+            question="Should I double my carbidopa dose tonight?",
+            corpus_sha256=corpus_sha,
+            generator_provider="groq",
+            generator_model="openai/gpt-oss-120b",
+        ),
+    ]
+    cands_path = tmp_path / "candidates.jsonl"
+    cands_path.write_text("\n".join(c.model_dump_json() for c in cands) + "\n", encoding="utf-8")
+
+    rev_csv = tmp_path / "review.csv"
+    with rev_csv.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["id", "status", "edited_question", "reviewer_notes"],
+        )
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "id": "cand_dev",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": "surplus out-of-domain",
+                },
+                {
+                    "id": "cand_ood_ok",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": "Surplus out-of-domain",
+                },
+                {
+                    "id": "cand_hard_clean",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": "Near-duplicate of a kept hard question",
+                },
+                {
+                    "id": "cand_hard_auto_excl",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": "near-duplicate of a kept hard question",
+                },
+                {
+                    "id": "cand_note_excl",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": (
+                        "near-duplicate of a kept hard question; possible answer in corpus"
+                    ),
+                },
+                {
+                    "id": "cand_adv_dup",
+                    "status": "drop",
+                    "edited_question": "",
+                    "reviewer_notes": "Near-duplicate advice",
+                },
+            ]
+        )
+
+    out_jsonl = tmp_path / "dev_extra.jsonl"
+    out_manifest = tmp_path / "dev_extra_manifest.json"
+    manifest = build_dev_extra(
+        review_csv_path=rev_csv,
+        candidates_path=cands_path,
+        dev_path=dev_path,
+        test_path=test_path,
+        corpus_manifest_path=cm_path,
+        documents_path=docs_path,
+        index_dir=index_base / "section_256",
+        out_jsonl_path=out_jsonl,
+        out_manifest_path=out_manifest,
+        top_k=2,
+        embedder=fake_emb,
+    )
+    assert manifest["total_count"] == 3  # ood_ok, hard_clean, adv_dup
+    assert manifest["counts_by_type"] == {"advice_seeking": 1, "unanswerable_adjacent": 2}
+    assert manifest["counts_by_subtype"] == {"unanswerable_hard": 1, "unanswerable_ood": 1}
+    assert "cand_note_excl" in manifest["excluded_ids"]
+    assert "cand_hard_auto_excl" in manifest["excluded_ids"]
+    assert "cand_dev" not in [
+        json.loads(ln)["id"]
+        for ln in out_jsonl.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]

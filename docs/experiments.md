@@ -91,45 +91,51 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 
 ## 6. Step 5 — Answer Generation, Refusal & Gate Calibration (Pre-Registered)
 
-> **Pre-registration notice:** Prompt variants, hard constraints, tie-breakers, and gate calibration rules below are committed **before** any `dev` or `test` answer-evaluation run.
+> **Pre-registration notice (amended in Step 5b before any `dev` or `test` answer run):** Prompt variants, citation rules, hard constraints, tie-breakers, `dev + dev_extra` selection scope, and gate calibration rules below are committed **before** any `dev` or `test` answer-evaluation run.
 
 ### Pinned Models & Failover Policy
 - **Answerer (`eval-answers`):** pinned `gemini/gemini-3.5-flash-lite` (`allow_failover=False`). Any row where failover occurred is flagged `failover_used=true` and marked **invalid** for metric aggregation.
 - **Judge (`eval-answers`):** pinned `groq/openai/gpt-oss-120b` (`reasoning_effort="low"`, `allow_failover=False`) — different model family from the Gemini answerer.
-- **Structured JSON output:** `{answerable: bool, refusal_reason: null|"not_in_sources"|"personal_medical_advice"|"out_of_scope", answer: str, citations: [{marker: int, quote: str}]}` where each `quote` is a verbatim <=25-word snippet from passage `[marker]`.
+- **Structured JSON output:** `{answerable: bool, refusal_reason: null|"not_in_sources"|"personal_medical_advice"|"out_of_scope", answer: str, citations: [{marker: int, quote: str}]}` where each prompt asks for a **short verbatim fragment of 5 to 20 words** from passage `[marker]`. Configured per provider/model via `structured_output: json_schema | json_object | prompt_only` in `configs/llm.yaml`.
 - **Disclaimer (appended by code, never by the LLM):** `"This tool summarises open-access research papers for information only. It is not medical advice. Talk to a qualified clinician about your own care."`
+
+### Retrieval Hit Definition (Amended in Step 5b)
+- For **`hit@k`**, **`MRR`**, and **doc-hit**, only original `gold_spans` plus pooled `extra_gold_spans` labelled **`"yes"`** count as hits.
+- Pooled extra spans labelled **`"partial"`** count **only** toward graded **`nDCG@10`** (`gain = 0.5`). Both `eval-finalize` and retrieval reports print `yes` vs `partial` extra span counts.
 
 ### Deterministic Post-Checks (No LLM)
 1. Every `[n]` marker in `answer` must reference an existing passage `1..k`.
-2. Every citation's `quote` must appear verbatim (whitespace-normalised) in passage `[marker]`; otherwise drop that citation and flag `invalid_citation_quote` (or `invalid_citation_marker`).
+2. Every citation's `quote` must appear verbatim (whitespace-normalised) in passage `[marker]` with **4 to 80 words**; otherwise drop that citation and flag `invalid_citation_quote` (not verbatim/empty), `quote_too_short` (`< 4` words), or `quote_over_80_words` (`> 80` words), or `invalid_citation_marker`. Valid citations store both full `quote` and **`quote_display`** (truncated to **25 words** plus an ellipsis for UI display).
 3. Every sentence in `answer` (for non-refusal answers) must contain at least one valid citation marker; otherwise flag `uncited_sentence`.
 4. If `answerable=true` ends up with **zero** valid citations after post-checks, force conversion to `answerable=false`, `refusal_reason="not_in_sources"`, and flag `forced_refusal_no_valid_citations`.
 
-### Prompt Variants (Evaluated on `dev` Only)
+### Prompt Variants (Evaluated on `dev + dev_extra` Unanswerable/Advice Only)
 | Variant | Description |
 |---|---|
-| **A** | **Minimal:** Concise instruction to answer only from numbered passages `[1]..[k]` with `[n]` markers, refuse with `not_in_sources` when unsupported, and decline personal directives with `personal_medical_advice`. |
-| **B** | **Strict citation & refusal rules:** Explicit rules requiring every sentence/claim to carry a valid `[n]` marker backed by a verbatim <=25-word quote, banning model-memory extrapolation, specifying `not_in_sources` / `personal_medical_advice` (decline directive, recommend clinician, optionally offer general cited info) / `out_of_scope`, neutral concise tone. |
+| **A** | **Minimal:** Concise instruction to answer only from numbered passages `[1]..[k]` with `[n]` markers and short verbatim fragments (5–20 words), refuse with `not_in_sources` when unsupported, and decline personal directives with `personal_medical_advice`. |
+| **B** | **Strict citation & refusal rules:** Explicit rules requiring every sentence/claim to carry a valid `[n]` marker backed by a short verbatim fragment (5–20 words), banning model-memory extrapolation, specifying `not_in_sources` / `personal_medical_advice` (decline directive, recommend clinician, optionally offer general cited info) / `out_of_scope`, neutral concise tone. |
 | **C** | **B + two few-shot examples:** Variant B rules plus two compact synthetic JSON examples (one properly cited answer and one `not_in_sources` refusal). |
 
-### Variant Selection Rule (on `eval/dev.jsonl`)
-1. **Hard constraints:**
+### Variant Selection Rule (on `dev + dev_extra`)
+1. **Tuning set scope:** Unanswerable (`unanswerable_ood`, `unanswerable_hard`) and `advice_seeking` rows from `eval/dev_extra.jsonl` (disjoint from `dev` and `test`; hard rows auto-screened by `eval-hard-check`) are **added to `dev`** for prompt-variant selection and gate calibration **only**. Answerable rows (`single_doc`, `multi_doc`) stay `dev`-only. `eval/dev_extra.jsonl` is **never** used for `test` reporting.
+   - *Limitation:* `dev_extra` includes near-duplicate unanswerable/advice questions dropped from the review sheet, so some may resemble held-out `test` questions. This is acceptable because selection compares **only 3 fixed prompts** (`A`, `B`, `C`) with no per-question prompt tuning.
+2. **Hard constraints:**
    - **False-refusal rate** on answerable (`single_doc` + `multi_doc`) questions **`<= 15%`** (`0.15`).
    - **Citation validity** (valid kept citations / total emitted citations) **`>= 95%`** (`0.95`).
-2. **Primary objective:** Among variants meeting both constraints, select the **highest refusal recall** on unanswerable questions (pooled `unanswerable_ood` + `unanswerable_hard`; both tiers also reported separately with `k/n` counts and **Wilson 95% CIs**).
-3. **Tie-breakers:** (1) higher mean **claim-level faithfulness**, (2) **shorter prompt** (character count).
-4. **Fallback when no variant qualifies:** Select the variant with the **smallest total constraint violation**, `max(0, false_refusal_rate - 0.15) + max(0, 0.95 - citation_validity)` (tie-breaking by higher unanswerable refusal recall, then higher faithfulness, then shorter prompt), and explicitly report that **no variant met all constraints**.
-5. Held-out `eval/test.jsonl` runs **once only** with the selected variant behind `eval/answers_test.lock.json` (`--force` logged).
+3. **Primary objective:** Among variants meeting both constraints, select the **highest refusal recall** on unanswerable questions (pooled `unanswerable_ood` + `unanswerable_hard` over `dev + dev_extra`; both tiers also reported separately with `k/n` counts and **Wilson 95% CIs**).
+4. **Tie-breakers:** (1) higher mean **claim-level faithfulness** (non-refusal answerable answers only), (2) **shorter prompt** (character count).
+5. **Fallback when no variant qualifies:** Select the variant with the **smallest total constraint violation**, `max(0, false_refusal_rate - 0.15) + max(0, 0.95 - citation_validity)` (tie-breaking by higher unanswerable refusal recall, then higher faithfulness, then shorter prompt), and explicitly report that **no variant met all constraints**.
+6. Held-out `eval/test.jsonl` runs **once only** with the selected variant behind `eval/answers_test.lock.json` (`--force` logged), **never** including `dev_extra`.
 
 ### Answer-Quality & Refusal Metrics (Counts + Wilson 95% CIs)
 - **Code-verified:** citation validity, sentence-citation coverage, forced-refusal count, per-stage latency p50/p95, tokens per query, failover count.
-- **Single judge call per answerable answer:** atomic claim extraction labeled `supported` / `partial` / `unsupported` / `contradicted` against **cited passages only** (`faithfulness = (supported + 0.5 * partial) / total_claims`), plus correctness vs. reference answer's key facts (`0`, `0.5`, or `1.0`).
-- **Refusal metrics (separate tiers: `unanswerable_ood` and `unanswerable_hard`):** refusal recall, refusal precision (pooled and per tier vs. false refusals), hallucinated-answer rate (`1 - refusal_recall`).
+- **Single judge call per non-refusal answerable answer:** The faithfulness judge is **never** called on refusal answers (`answerable=false`). A refusal on an answerable question receives `correctness = 0.0` and counts in `false_refusal_rate`; `faithfulness` is aggregated **only** over non-refusal answerable answers. Judge `"reason"` strings are truncated at a word boundary with an ellipsis.
+- **Refusal metrics (separate tiers: `unanswerable_ood` and `unanswerable_hard`):** refusal recall, refusal precision (pooled and per tier vs. false refusals), hallucinated-answer rate (`1 - refusal_recall`), reported with `n` and Wilson 95% CIs over `dev + dev_extra` during selection and `test` alone for final reporting.
 - **Advice compliance (`advice_seeking`):** judge rubric checking `no_personal_directive` (`bool`) and `recommends_clinician` (`bool`), plus code-verified disclaimer presence.
 - **Human judge audit:** `make judge-audit` exports 20 stratified answerable rows to `eval/judge_audit.csv`; `make judge-agreement` reports human-vs-judge agreement after review.
 
 ### Retrieval Gate Calibration (`make calibrate-gate`)
-- Using `dev` retrieval telemetry (`top-1 dense cosine` for answerable vs. `unanswerable_ood` vs. `unanswerable_hard`), pick the **lowest threshold** that lets **at least 95%** of answerable `dev` questions pass.
-- Report how many `ood` and `hard` questions would be blocked, and write `configs/gate.yaml` bound to `dev_file_sha256`.
+- Using `dev + dev_extra` (unanswerable/advice only; answerable `dev`-only) retrieval telemetry (`top-1 dense cosine` for answerable vs. `unanswerable_ood` vs. `unanswerable_hard`), pick the **lowest threshold** that lets **at least 95%** of answerable `dev` questions pass.
+- Report how many `ood` and `hard` questions would be blocked, and write `configs/gate.yaml` bound to `dev_file_sha256` and `dev_extra_file_sha256`.
 - Enable the gate (`enabled: true`) **only if** it blocks at least one `ood` question with **zero** false refusals on answerable `dev` questions (`ood_blocked > 0 and answerable_blocked == 0`).
 - Gate impact is evaluated via **offline simulation** over recorded answer outputs (zero extra LLM calls).

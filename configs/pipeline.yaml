@@ -17,7 +17,9 @@ answerer:
   role: "answerer"
   prompt_variant: "B"
   allow_failover: false
-  max_quote_words: 25
+  min_quote_words: 4
+  max_quote_words: 80
+  display_quote_words: 25
 
 gate:
   enabled: false

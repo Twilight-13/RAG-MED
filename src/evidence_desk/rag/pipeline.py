@@ -160,7 +160,9 @@ def answer_question(
     verified = verify_and_finalize_answer(
         llm_out,
         chunks,
+        min_quote_words=pipeline_config.answerer.min_quote_words,
         max_quote_words=pipeline_config.answerer.max_quote_words,
+        display_quote_words=pipeline_config.answerer.display_quote_words,
     )
     verify_ms = (time.perf_counter() - verify_start) * 1000.0
     total_ms = (time.perf_counter() - total_start) * 1000.0

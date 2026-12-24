@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AllowedProvider = Literal["gemini", "groq"]
 AllowedRole = Literal["question_gen", "judge", "self_contained", "answerer"]
+StructuredOutputMode = Literal["json_schema", "json_object", "prompt_only"]
 
 
 class LLMKeySettings(BaseSettings):
@@ -33,13 +34,14 @@ class LLMKeySettings(BaseSettings):
 
 
 class ModelQuotaOverride(BaseModel):
-    """Optional per-model rate-limit overrides under a provider."""
+    """Optional per-model rate-limit and structured-output overrides under a provider."""
 
     rpm: int | None = Field(default=None, ge=1)
     rpd: int | None = Field(default=None, ge=1)
     tpm: int | None = Field(default=None, ge=1)
     tpd: int | None = Field(default=None, ge=1)
     tpd_stop_reserve_fraction: float | None = Field(default=None, ge=0.0, lt=1.0)
+    structured_output: StructuredOutputMode | None = None
 
 
 class ResolvedModelLimits(BaseModel):
@@ -63,8 +65,16 @@ class ProviderConfig(BaseModel):
     tpd: int | None = Field(default=None, ge=1)
     tpd_stop_reserve_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
     models: dict[str, ModelQuotaOverride] = Field(default_factory=dict)
+    structured_output: StructuredOutputMode = "json_schema"
     timeout_seconds: float = Field(default=60.0, gt=0.0)
     max_retries: int = Field(default=4, ge=0)
+
+    def structured_output_for_model(self, model: str) -> StructuredOutputMode:
+        """Return effective structured-output mode for ``model`` under this provider."""
+        override = self.models.get(model)
+        if override is not None and override.structured_output is not None:
+            return override.structured_output
+        return self.structured_output
 
     def limits_for_model(self, model: str) -> ResolvedModelLimits:
         """Return effective rate limits combining provider defaults with model overrides."""

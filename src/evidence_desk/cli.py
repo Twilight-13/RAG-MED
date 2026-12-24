@@ -10,6 +10,7 @@ from pathlib import Path
 
 from evidence_desk.config import LogSettings, Settings, load_corpus_config
 from evidence_desk.eval import (
+    build_dev_extra,
     calibrate_retrieval_gate,
     compute_judge_agreement,
     export_judge_audit,
@@ -232,6 +233,20 @@ def build_parser() -> argparse.ArgumentParser:
     ev_fin.add_argument("--out-dir", type=Path, default=Path("eval"))
     ev_fin.add_argument("--seed", type=int, default=42)
     ev_fin.add_argument("--dev-size", type=int, default=30)
+
+    ev_dext = subparsers.add_parser(
+        "eval-dev-extra",
+        help="Build eval/dev_extra.jsonl tuning set (unanswerable/advice only, disjoint).",
+    )
+    ev_dext.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
+    ev_dext.add_argument("--review-csv", type=Path, default=Path("eval/review/review.csv"))
+    ev_dext.add_argument("--candidates", type=Path, default=Path("eval/candidates.jsonl"))
+    ev_dext.add_argument("--dev-file", type=Path, default=Path("eval/dev.jsonl"))
+    ev_dext.add_argument("--test-file", type=Path, default=Path("eval/test.jsonl"))
+    ev_dext.add_argument("--index", type=Path, default=Path("data/indexes/section_256"))
+    ev_dext.add_argument("--out", type=Path, default=Path("eval/dev_extra.jsonl"))
+    ev_dext.add_argument("--out-manifest", type=Path, default=Path("eval/dev_extra_manifest.json"))
+    ev_dext.add_argument("--top-k", type=int, default=5)
 
     ev_smoke = subparsers.add_parser(
         "eval-smoke-export",
@@ -540,7 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"  {row['provider']}/{row['model']}: "
                 f"req={row['daily_requests']}/{row['rpd_cap']} (rem={row['requests_remaining']}) "
-                f"| {tok_part} | status={status}"
+                f"| {tok_part} | transient_errors={row['transient_errors']} | status={status}"
             )
         return 0
 
@@ -687,9 +702,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             dev_size=args.dev_size,
         )
+        ps = manifest["pooling_stats"]
         print(
             f"[run_id={run_id}] Finalized eval splits at {args.out_dir} | "
-            f"splits={manifest['counts_by_split']} types={manifest['counts_by_type']}"
+            f"splits={manifest['counts_by_split']} types={manifest['counts_by_type']} | "
+            f"extra_spans=(yes={ps['extra_gold_spans_yes']}, "
+            f"partial={ps['extra_gold_spans_partial']})"
+        )
+        return 0
+
+    if args.command == "eval-dev-extra":
+        corpus_cfg = load_corpus_config(args.corpus_config)
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        try:
+            dx_manifest = build_dev_extra(
+                review_csv_path=args.review_csv,
+                candidates_path=args.candidates,
+                dev_path=args.dev_file,
+                test_path=args.test_file,
+                corpus_manifest_path=corpus_cfg.corpus_manifest_path,
+                documents_path=corpus_cfg.documents_path,
+                index_dir=args.index,
+                out_jsonl_path=args.out,
+                out_manifest_path=args.out_manifest,
+                top_k=args.top_k,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"[run_id={run_id}] Wrote dev_extra to {args.out} | "
+            f"total={dx_manifest['total_count']} types={dx_manifest['counts_by_type']} "
+            f"subtypes={dx_manifest['counts_by_subtype']} "
+            f"excluded={len(dx_manifest['excluded_ids'])}"
         )
         return 0
 
@@ -926,9 +972,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(
             f"[run_id={run_id}] Wrote gate config {args.out} | threshold={summary['threshold']} "
-            f"enabled={summary['enabled']} ans_passed={summary['answerable_passed']}/"
-            f"{summary['answerable_total']} ood_blocked={summary['ood_blocked']}/"
-            f"{summary['ood_total']} hard_blocked={summary['hard_blocked']}/{summary['hard_total']}"
+            f"enabled={summary['enabled']} dev_extra={summary['dev_extra_count']} "
+            f"ans_passed={summary['answerable_passed']}/{summary['answerable_total']} "
+            f"ood_blocked={summary['ood_blocked']}/{summary['ood_total']} "
+            f"hard_blocked={summary['hard_blocked']}/{summary['hard_total']}"
         )
         return 0
 

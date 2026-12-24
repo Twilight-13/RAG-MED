@@ -4,9 +4,20 @@ import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 ClaimLabel = Literal["supported", "partial", "unsupported", "contradicted"]
+
+
+def truncate_reason(text: str, *, max_chars: int = 240) -> str:
+    """Truncate a judge reason string at a word boundary with an ellipsis."""
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[:max_chars].rstrip()
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return clipped + "…"
 
 
 class ClaimJudgment(BaseModel):
@@ -15,6 +26,11 @@ class ClaimJudgment(BaseModel):
     claim: str
     label: ClaimLabel
     reason: str = ""
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _truncate_reason(cls, value: str | None) -> str:
+        return truncate_reason(str(value or ""))
 
 
 def wilson_interval(k: int, n: int, *, z: float = 1.959963984540054) -> tuple[float, float]:

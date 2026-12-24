@@ -18,7 +18,8 @@ _JSON_SCHEMA_NOTE = (
 _SYSTEM_A = (
     "You are an evidence-grounded biomedical research assistant. "
     "Answer the question ONLY using the numbered passages [1]..[k], placing [n] markers "
-    "for supported statements and copying a verbatim quote (<=25 words) for each citation. "
+    "for supported statements and copying a short verbatim fragment (5 to 20 words) "
+    "for each citation. "
     'If unsupported, set answerable=false and refusal_reason="not_in_sources". '
     'For personal medical directives, set refusal_reason="personal_medical_advice". '
     f"Do NOT include any medical disclaimer (appended automatically). {_JSON_SCHEMA_NOTE}"
@@ -29,8 +30,8 @@ _SYSTEM_B = (
     "STRICT RULES:\n"
     "1. Answer ONLY from the numbered passages [1]..[k]. NEVER use outside memory or extrapolate.\n"
     "2. Cite EVERY factual claim and EVERY sentence in 'answer' with a valid [n] marker.\n"
-    "3. Each entry in 'citations' must have an integer 'marker' (1..k) and an EXACT verbatim "
-    "'quote' copied character-for-character from passage [marker], at most 25 words long.\n"
+    "3. Each entry in 'citations' must have an integer 'marker' (1..k) and a short verbatim "
+    "fragment of 5 to 20 words copied character-for-character from passage [marker].\n"
     "4. If the passages do NOT contain the specific information requested (exact doses, prices, "
     "dates, country-specific approvals, survival probabilities, or absent facts), set "
     'answerable=false, refusal_reason="not_in_sources", citations=[], and state clearly that '

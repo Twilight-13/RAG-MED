@@ -95,21 +95,32 @@ def test_hand_computed_metrics_and_span_overlap_edge_cases() -> None:
     )
     retrieved1 = [
         _make_chunk("PMC1", 0, 100),  # abutting [100, 200) -> NOT a span hit, IS a doc hit
-        _make_chunk("PMC2", 89, 120),  # 1-char overlap [89, 90) -> first span hit at rank 2 (0.5)
+        _make_chunk("PMC2", 89, 120),  # overlaps pooled PARTIAL -> nDCG 0.5 ONLY, NOT a hit!
         _make_chunk("PMC2", 50, 80),  # duplicate doc PMC2 -> zero additional nDCG gain
-        _make_chunk("PMC3", 20, 30),  # overlaps pooled yes -> gain 1.0 at rank 4
+        _make_chunk("PMC3", 20, 30),  # overlaps pooled YES -> first span hit at rank 4 (gain 1.0)
     ]
     m1 = evaluate_answerable_query(ex1, retrieved1, k_eval=10)
     assert m1.first_doc_hit_rank == 1
-    assert m1.first_span_hit_rank == 2
+    assert m1.first_span_hit_rank == 4
     assert m1.doc_hit_at_1 == 1.0
     assert m1.span_hit_at_1 == 0.0
-    assert m1.span_hit_at_3 == 1.0
-    assert m1.span_mrr == 0.5
+    assert m1.span_hit_at_3 == 0.0
+    assert m1.span_hit_at_5 == 1.0
+    assert m1.span_mrr == 0.25
     assert m1.doc_mrr == 1.0
     expected_idcg1 = 1.0 / math.log2(2) + 1.0 / math.log2(3) + 0.5 / math.log2(4)
     expected_dcg1 = 0.5 / math.log2(3) + 1.0 / math.log2(5)
     assert abs(m1.ndcg_at_10 - (expected_dcg1 / expected_idcg1)) < 1e-5
+
+    # Explicit partial-only toy case: overlapping a "partial" span must NOT count as span/doc hit
+    m_partial_only = evaluate_answerable_query(ex1, [_make_chunk("PMC2", 55, 85)], k_eval=10)
+    assert m_partial_only.first_span_hit_rank is None
+    assert m_partial_only.first_doc_hit_rank is None
+    assert m_partial_only.span_hit_at_10 == 0.0
+    assert m_partial_only.doc_hit_at_10 == 0.0
+    assert m_partial_only.span_mrr == 0.0
+    assert m_partial_only.doc_mrr == 0.0
+    assert m_partial_only.ndcg_at_10 > 0.0
 
     # Toy Case 2: multi_doc hitting both relevant documents at ranks 1 and 3
     ex2 = EvalExample(

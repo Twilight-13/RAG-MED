@@ -23,6 +23,7 @@ class _ModelBudgetState:
     day_key: str = ""
     daily_requests: int = 0
     daily_tokens: int = 0
+    transient_errors: int = 0
 
 
 def _bucket_label(provider: str, model: str) -> str:
@@ -59,6 +60,7 @@ class ProviderRateLimiter:
             state.day_key = today
             state.daily_requests = 0
             state.daily_tokens = 0
+            state.transient_errors = 0
             state.rpm_window.clear()
             state.tpm_window.clear()
         return state
@@ -74,6 +76,29 @@ class ProviderRateLimiter:
         with self._lock:
             state = self._get_state(provider, model)
             state.daily_tokens = max(state.daily_tokens, max(0, tokens))
+
+    def seed_transient_errors(self, provider: str, count: int, model: str = "") -> None:
+        """Seed today's transient error count from persisted logs for ``(provider, model)``."""
+        with self._lock:
+            state = self._get_state(provider, model)
+            state.transient_errors = max(state.transient_errors, max(0, count))
+
+    def record_counted_request(self, provider: str, *, model: str = "") -> None:
+        """Increment daily request count (called only for HTTP 2xx or 429 responses)."""
+        with self._lock:
+            state = self._get_state(provider, model)
+            state.daily_requests += 1
+
+    def record_transient_error(self, provider: str, *, model: str = "") -> None:
+        """Increment daily transient error count (5xx, timeout, connection errors)."""
+        with self._lock:
+            state = self._get_state(provider, model)
+            state.transient_errors += 1
+
+    def get_transient_errors(self, provider: str, model: str = "") -> int:
+        """Return today's transient error count for ``(provider, model)``."""
+        with self._lock:
+            return self._get_state(provider, model).transient_errors
 
     def get_daily_usage(self, provider: str, model: str = "") -> tuple[int, int]:
         """Return ``(daily_requests, daily_tokens)`` for ``(provider, model)`` today."""
@@ -114,6 +139,7 @@ class ProviderRateLimiter:
         tpd: int | None = None,
         tpd_stop_reserve_fraction: float = 0.0,
         estimated_tokens: int = 0,
+        count_request: bool = True,
     ) -> None:
         """Wait for RPM/TPM headroom and consume one request slot for ``(provider, model)``."""
         est_tok = max(0, estimated_tokens)
@@ -159,7 +185,8 @@ class ProviderRateLimiter:
                     state.rpm_window.append(now)
                     if est_tok > 0:
                         state.tpm_window.append((now, est_tok))
-                    state.daily_requests += 1
+                    if count_request:
+                        state.daily_requests += 1
                     return
 
             self._sleep(sleep_for)

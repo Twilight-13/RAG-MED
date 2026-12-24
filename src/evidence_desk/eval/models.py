@@ -119,13 +119,21 @@ class EvalExample(BaseModel):
 
 
 def all_gold_spans(example: EvalExample) -> list[GoldSpan]:
-    """Return both original gold_spans and pooled extra_gold_spans for hit evaluation."""
+    """Return original gold_spans plus all pooled extra_gold_spans (for graded nDCG)."""
     return [*example.gold_spans, *example.extra_gold_spans]
 
 
+def hit_gold_spans(example: EvalExample) -> list[GoldSpan]:
+    """Return original gold_spans plus pooled extra_gold_spans labelled 'yes' ONLY."""
+    return [
+        *example.gold_spans,
+        *(sp for sp in example.extra_gold_spans if sp.pool_label == "yes"),
+    ]
+
+
 def is_chunk_span_hit(pmcid: str, chunk_start: int, chunk_end: int, example: EvalExample) -> bool:
-    """Return True if [chunk_start, chunk_end] overlaps any original or pooled gold span."""
-    for span in all_gold_spans(example):
+    """Return True if [chunk_start, chunk_end] overlaps any original or pooled 'yes' gold span."""
+    for span in hit_gold_spans(example):
         if span.pmcid == pmcid and max(chunk_start, span.start) < min(chunk_end, span.end):
             return True
     return False

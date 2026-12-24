@@ -16,7 +16,13 @@ from evidence_desk.eval.answer_metrics import (
     compute_refusal_metrics,
     format_rate_wilson,
     select_prompt_variant,
+    truncate_reason,
     wilson_interval,
+)
+from evidence_desk.eval.dev_extra import (
+    build_dev_extra,
+    load_dev_extra_for_tuning,
+    validate_dev_extra_disjoint,
 )
 from evidence_desk.eval.experiments import (
     LATENCY_TIE_TOLERANCE_MS,
@@ -70,6 +76,7 @@ from evidence_desk.eval.models import (
     QuestionType,
     UnanswerableSubtype,
     all_gold_spans,
+    hit_gold_spans,
     is_chunk_span_hit,
 )
 from evidence_desk.eval.paraphrase import ParaphraseSummary, generate_paraphrase_set
@@ -142,6 +149,7 @@ __all__ = [
     "all_gold_spans",
     "attach_paired_differences",
     "bootstrap_confidence_interval",
+    "build_dev_extra",
     "calibrate_retrieval_gate",
     "choose_gate_threshold",
     "compute_gate_calibration_summary",
@@ -161,11 +169,13 @@ __all__ = [
     "generate_eval_candidates",
     "generate_paraphrase_set",
     "has_banned_deictic_phrase",
+    "hit_gold_spans",
     "is_chunk_span_hit",
     "is_config_selectable",
     "judge_advice_response",
     "judge_answerable_response",
     "load_candidates",
+    "load_dev_extra_for_tuning",
     "load_eval_examples",
     "load_experiment_suite",
     "log_result_to_mlflow",
@@ -185,7 +195,9 @@ __all__ = [
     "span_overlaps_chunk",
     "span_relevance_grade",
     "summarize_latencies",
+    "truncate_reason",
     "upgrade_eval_candidates",
+    "validate_dev_extra_disjoint",
     "verify_quote_in_canonical",
     "wilson_interval",
     "write_stage_reports",

@@ -443,3 +443,149 @@ def test_per_model_quotas_reasoning_effort_and_cli_llm_usage(
     assert "BELOW_RESERVE" in out
     assert "groq/qwen/qwen3.8-27b: req=0/950" in out
     assert "gemini/gemini-3.5-flash-lite: req=1/250" in out
+    assert "transient_errors=0" in out
+
+
+def test_5xx_retries_do_not_count_toward_rpd_and_log_transient_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=4)
+    cfg.providers["gemini"].rpd = 2
+    seq = [503, 502, 500, 503, 200]
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        code = seq[calls["n"]]
+        calls["n"] += 1
+        if code >= 500:
+            return httpx.Response(code, text=f"transient {code}")
+        return httpx.Response(200, json=_ok_body('{"answer": "ok", "score": 7}'))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client,
+            sleep_fn=sleeps.append,
+        )
+        target = cfg.roles["answerer"].primary
+        # Pinned call retries through 4 x 5xx and succeeds on try 5!
+        parsed, resp = client.complete_json_target(
+            "answerer",
+            target,
+            [{"role": "user", "content": "hi"}],
+            _ToySchema,
+            bypass_cache=True,
+        )
+        assert parsed.score == 7
+        assert resp.failover_used is False
+        assert calls["n"] == 5
+        assert len(sleeps) == 4
+        # ONLY the single 200 counts toward RPD; the 4 x 5xx are transient_errors!
+        usage = client.daily_usage("gemini", target.model)
+        assert usage["daily_requests"] == 1
+        assert usage["transient_errors"] == 4
+
+        # Now test exhausting all 5 tries on 5xx (must raise LLMError and NOT consume RPD)
+        calls_fail = {"n": 0}
+
+        def _always_503(request: httpx.Request) -> httpx.Response:
+            calls_fail["n"] += 1
+            return httpx.Response(503, text="still down")
+
+    with httpx.Client(transport=httpx.MockTransport(_always_503)) as http_client2:
+        client2 = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client2,
+            sleep_fn=lambda _: None,
+        )
+        with pytest.raises(LLMError, match="HTTP 503"):
+            client2.chat_target(
+                "answerer",
+                target,
+                [{"role": "user", "content": "down"}],
+                bypass_cache=True,
+            )
+        assert calls_fail["n"] == 5
+        assert client2.daily_usage("gemini", target.model)["daily_requests"] == 1
+        assert client2.daily_usage("gemini", target.model)["transient_errors"] == 9
+
+    # Check 429 DOES count toward RPD
+    def _single_429_then_ok(request: httpx.Request) -> httpx.Response:
+        if _single_429_then_ok.n == 0:  # type: ignore[attr-defined]
+            _single_429_then_ok.n += 1  # type: ignore[attr-defined]
+            return httpx.Response(429, headers={"Retry-After": "0.1"}, text="rate limited")
+        return httpx.Response(200, json=_ok_body("after 429"))
+
+    _single_429_then_ok.n = 0  # type: ignore[attr-defined]
+    cfg.providers["gemini"].rpd = 10
+    with httpx.Client(transport=httpx.MockTransport(_single_429_then_ok)) as http_client3:
+        client3 = LLMClient(
+            cfg,
+            api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+            http_client=http_client3,
+            sleep_fn=lambda _: None,
+        )
+        client3.chat_target(
+            "answerer",
+            target,
+            [{"role": "user", "content": "429 check"}],
+            bypass_cache=True,
+        )
+        u3 = client3.daily_usage("gemini", target.model)
+        # Prior 1 (200) + 1 (429) + 1 (200) = 3 counted requests; transient stays 9
+        assert u3["daily_requests"] == 3
+        assert u3["transient_errors"] == 9
+
+    # Verify llm-usage CLI prints transient_errors count
+    from evidence_desk.cli import main as cli_main
+
+    cfg_yaml = tmp_path / "llm_5xx.yaml"
+    cfg_yaml.write_text(
+        Path("configs/llm.yaml")
+        .read_text(encoding="utf-8")
+        .replace("logs/llm_calls.jsonl", cfg.calls_log_path.as_posix()),
+        encoding="utf-8",
+    )
+    assert cli_main(["llm-usage", "--llm-config", str(cfg_yaml)]) == 0
+    out = capsys.readouterr().out
+    assert "transient_errors=9" in out
+
+
+def test_structured_output_modes_per_provider(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path, max_retries=0)
+    seen_fmts: list[object] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_fmts.append(body.get("response_format"))
+        return httpx.Response(200, json=_ok_body('{"answer": "ok", "score": 3}'))
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        target = cfg.roles["answerer"].primary
+        for mode, expected in (
+            ("json_schema", "json_schema"),
+            ("json_object", "json_object"),
+            ("prompt_only", None),
+        ):
+            cfg.providers["gemini"].structured_output = mode  # type: ignore[assignment]
+            client = LLMClient(
+                cfg,
+                api_keys={"gemini": "fake-gem", "groq": "fake-groq"},
+                http_client=http_client,
+                sleep_fn=lambda _: None,
+            )
+            client.complete_json_target(
+                "answerer",
+                target,
+                [{"role": "user", "content": mode}],
+                _ToySchema,
+                bypass_cache=True,
+            )
+            got = seen_fmts[-1]
+            if expected is None:
+                assert got is None
+            else:
+                assert isinstance(got, dict) and got["type"] == expected

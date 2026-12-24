@@ -468,6 +468,15 @@ def finalize_eval_set(
         "pooling_stats": {
             "items_with_extra_gold_spans": sum(1 for ex in kept_examples if ex.extra_gold_spans),
             "total_extra_gold_spans": sum(len(ex.extra_gold_spans) for ex in kept_examples),
+            "extra_gold_spans_yes": sum(
+                1 for ex in kept_examples for sp in ex.extra_gold_spans if sp.pool_label == "yes"
+            ),
+            "extra_gold_spans_partial": sum(
+                1
+                for ex in kept_examples
+                for sp in ex.extra_gold_spans
+                if sp.pool_label == "partial"
+            ),
             "flagged_non_unique": sum(1 for ex in kept_examples if "non_unique" in ex.flags),
         },
         "file_sha256": {

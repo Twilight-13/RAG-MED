@@ -185,6 +185,7 @@ class LLMClient:
         today = self._limiter.current_day()
         counts: dict[tuple[str, str], int] = {}
         tokens: dict[tuple[str, str], int] = {}
+        transients: dict[tuple[str, str], int] = {}
         try:
             with log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -196,24 +197,52 @@ class LLMClient:
                     except json.JSONDecodeError:
                         continue
                     ts = str(row.get("ts", ""))
+                    if not ts.startswith(today) or row.get("cached", False):
+                        continue
+                    prov = str(row.get("provider", ""))
+                    mod = str(row.get("model", ""))
+                    if not prov or not mod:
+                        continue
+                    key = (prov, mod)
                     err = row.get("error")
-                    counted_request = err is None or str(err).startswith("HTTP ")
-                    if ts.startswith(today) and not row.get("cached", False) and counted_request:
-                        prov = str(row.get("provider", ""))
-                        mod = str(row.get("model", ""))
-                        if prov and mod:
-                            key = (prov, mod)
-                            counts[key] = counts.get(key, 0) + 1
-                            tok = int(row.get("prompt_tokens") or 0) + int(
-                                row.get("completion_tokens") or 0
+                    err_str = str(err) if err is not None else ""
+                    # Count ONLY 2xx (error is None) and HTTP 429 toward daily RPD cap
+                    counted_request = err is None or err_str.startswith("HTTP 429")
+                    if counted_request:
+                        counts[key] = counts.get(key, 0) + 1
+                        tok = int(row.get("prompt_tokens") or 0) + int(
+                            row.get("completion_tokens") or 0
+                        )
+                        tokens[key] = tokens.get(key, 0) + tok
+                    is_transient = (
+                        int(row.get("transient_errors") or 0) > 0
+                        or bool(row.get("transient_error", False))
+                        or err_str.startswith("HTTP 5")
+                        or any(
+                            err_str.startswith(prefix)
+                            for prefix in (
+                                "Timeout",
+                                "ReadTimeout",
+                                "ConnectTimeout",
+                                "PoolTimeout",
+                                "WriteTimeout",
+                                "ConnectError",
+                                "NetworkError",
+                                "RemoteProtocolError",
                             )
-                            tokens[key] = tokens.get(key, 0) + tok
+                        )
+                    )
+                    if is_transient:
+                        inc = int(row.get("transient_errors") or 1)
+                        transients[key] = transients.get(key, 0) + inc
         except OSError:
             return
         for (prov, mod), count in counts.items():
             self._limiter.seed_daily_count(prov, count, model=mod)
         for (prov, mod), tok_total in tokens.items():
             self._limiter.seed_daily_tokens(prov, tok_total, model=mod)
+        for (prov, mod), tr_total in transients.items():
+            self._limiter.seed_transient_errors(prov, tr_total, model=mod)
 
     def daily_usage(self, provider: AllowedProvider, model: str | None = None) -> dict[str, Any]:
         """Return current daily request and token counts alongside configured caps."""
@@ -252,6 +281,7 @@ class LLMClient:
                 limits.tpd_stop_reserve_fraction if limits.tpd is not None else None
             ),
             "reserve_tokens": reserve_tokens,
+            "transient_errors": self._limiter.get_transient_errors(provider, model),
             "below_reserve": below_reserve,
             "requests_exhausted": reqs >= limits.rpd,
         }
@@ -292,6 +322,7 @@ class LLMClient:
         failover_count: int,
         failover_used: bool,
         error: str | None,
+        transient_errors: int = 0,
     ) -> None:
         log_path: Path = self.config.calls_log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -307,6 +338,7 @@ class LLMClient:
             "cached": cached,
             "failover_count": failover_count,
             "failover_used": failover_used,
+            "transient_errors": transient_errors,
             "error": error,
         }
         with log_path.open("a", encoding="utf-8") as handle:
@@ -397,6 +429,7 @@ class LLMClient:
                     tpd=limits.tpd,
                     tpd_stop_reserve_fraction=limits.tpd_stop_reserve_fraction,
                     estimated_tokens=est_tokens,
+                    count_request=False,
                 )
                 response = self._client.post(
                     url,
@@ -425,6 +458,7 @@ class LLMClient:
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 latency_ms = (self._clock() - t0) * 1000.0
                 last_err = f"{type(exc).__name__}: {exc}"
+                self._limiter.record_transient_error(target.provider, model=target.model)
                 self._append_call_log(
                     role=role,
                     provider=target.provider,
@@ -436,6 +470,7 @@ class LLMClient:
                     failover_count=failover_count,
                     failover_used=failover_count > 0,
                     error=last_err,
+                    transient_errors=1,
                 )
                 if attempt >= prov_cfg.max_retries:
                     raise LLMError(last_err) from exc
@@ -445,6 +480,11 @@ class LLMClient:
             latency_ms = (self._clock() - t0) * 1000.0
             if response.status_code in _RETRYABLE_HTTP_CODES:
                 last_err = f"HTTP {response.status_code}: {response.text[:240]}"
+                is_transient = 500 <= response.status_code < 600
+                if response.status_code == 429:
+                    self._limiter.record_counted_request(target.provider, model=target.model)
+                elif is_transient:
+                    self._limiter.record_transient_error(target.provider, model=target.model)
                 self._append_call_log(
                     role=role,
                     provider=target.provider,
@@ -456,6 +496,7 @@ class LLMClient:
                     failover_count=failover_count,
                     failover_used=failover_count > 0,
                     error=last_err,
+                    transient_errors=1 if is_transient else 0,
                 )
                 if _is_hard_quota_error(response.status_code, response.text):
                     self._limiter.mark_exhausted(target.provider, limits.rpd, model=target.model)
@@ -480,6 +521,9 @@ class LLMClient:
                     error=last_err,
                 )
                 raise LLMError(last_err)
+
+            # 2xx response: count toward daily RPD cap
+            self._limiter.record_counted_request(target.provider, model=target.model)
 
             data = response.json()
             choices = data.get("choices") or []
@@ -567,6 +611,18 @@ class LLMClient:
             bypass_cache=bypass_cache,
         )
 
+    def _response_format_for_target(
+        self,
+        target: ModelTarget,
+        schema_model: type[BaseModel],
+    ) -> dict[str, Any] | None:
+        mode = self.config.providers[target.provider].structured_output_for_model(target.model)
+        if mode == "json_schema":
+            return _build_json_schema_response_format(schema_model)
+        if mode == "json_object":
+            return {"type": "json_object"}
+        return None
+
     def chat(
         self,
         role: AllowedRole,
@@ -576,6 +632,7 @@ class LLMClient:
         bypass_cache: bool = False,
         stop_on_token_budget: bool = True,
         response_format: dict[str, Any] | None = None,
+        schema_model: type[BaseModel] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> LLMResponse:
@@ -593,8 +650,13 @@ class LLMClient:
             }
             if target.reasoning_effort:
                 params["reasoning_effort"] = target.reasoning_effort
-            if response_format is not None:
-                params["response_format"] = response_format
+            eff_fmt = (
+                self._response_format_for_target(target, schema_model)
+                if schema_model is not None and response_format is None
+                else response_format
+            )
+            if eff_fmt is not None:
+                params["response_format"] = eff_fmt
 
             try:
                 return self._invoke_target(
@@ -675,7 +737,6 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> tuple[T, LLMResponse]:
         """Request JSON matching a Pydantic schema, retrying once with a repair prompt."""
-        resp_fmt = _build_json_schema_response_format(schema_model)
         return self._validate_or_repair_json(
             role,
             messages,
@@ -686,7 +747,7 @@ class LLMClient:
                 allow_failover=allow_failover,
                 bypass_cache=bypass_cache,
                 stop_on_token_budget=stop_on_token_budget,
-                response_format=resp_fmt,
+                schema_model=schema_model,
                 temperature=temp,
                 max_tokens=max_tokens,
             ),
@@ -705,7 +766,7 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> tuple[T, LLMResponse]:
         """Request JSON matching a schema against one explicit pinned ModelTarget."""
-        resp_fmt = _build_json_schema_response_format(schema_model)
+        resp_fmt = self._response_format_for_target(target, schema_model)
         return self._validate_or_repair_json(
             role,
             messages,

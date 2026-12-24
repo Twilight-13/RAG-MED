@@ -40,8 +40,8 @@ The finalized evaluation set separates unanswerable questions into two tiers (`u
 
 All evidence spans reference `canonical_text(doc)` (`"{heading}\n{text}"` blocks joined by `"\n\n"`).
 
-- **Span-level hit (primary):** After human review, `make eval-pool` runs `eval-pool` on `keep`/`edit` `single_doc` and `multi_doc` items, retrieves top-10 hybrid + top-10 dense chunks (union, deduped), verifies verbatim answering quotes (`yes` / `partial`) via pinned `gemini-3.5-flash-lite`, and appends canonical offsets as `extra_gold_spans` (`source="pooled"`) without modifying original `gold_spans`. A retrieved chunk `[chunk.start, chunk.end]` counts as a span hit if it matches `pmcid` and overlaps **any** span in `gold_spans + extra_gold_spans` (`max(chunk.start, span.start) < min(chunk.end, span.end)`). Items answered by `>= 3` other documents are flagged `non_unique` in `eval/review/pool_flags.csv` for human review, and `n_relevant_docs` is recorded per finalized example.
-- **Document-level hit (secondary):** A retrieved chunk's `pmcid` matches any relevant document `pmcid` in `gold_spans + extra_gold_spans` (for `multi_doc`, track both any-doc hit and all-docs recall).
+- **Span-level hit (primary):** After human review, `make eval-pool` runs `eval-pool` on `keep`/`edit` `single_doc` and `multi_doc` items, retrieves top-10 hybrid + top-10 dense chunks (union, deduped), verifies verbatim answering quotes (`yes` / `partial`) via pinned `gemini-3.5-flash-lite`, and appends canonical offsets as `extra_gold_spans` (`source="pooled"`) without modifying original `gold_spans`. For **`hit@k`**, **`MRR`**, and **doc-hit**, a retrieved chunk `[chunk.start, chunk.end]` counts as a hit **only** if it matches `pmcid` and overlaps a span in `gold_spans` or a pooled extra span labelled **`"yes"`** (`max(chunk.start, span.start) < min(chunk.end, span.end)`). Pooled spans labelled **`"partial"`** count **only** toward graded **`nDCG@10`** (`gain = 0.5`). Items answered by `>= 3` other documents are flagged `non_unique` in `eval/review/pool_flags.csv` for human review, and `n_relevant_docs` is recorded per finalized example.
+- **Document-level hit (secondary):** A retrieved chunk's `pmcid` matches any relevant document `pmcid` in `gold_spans` + pooled `"yes"` `extra_gold_spans` (for `multi_doc`, track both any-doc hit and all-docs recall). Docs supported **only** by `"partial"` pooled spans contribute `0.5` to `nDCG@10` only.
 
 ---
 
@@ -57,7 +57,7 @@ All evidence spans reference `canonical_text(doc)` (`"{heading}\n{text}"` blocks
 
 | Dimension | Metrics | Computation |
 |---|---|---|
-| **Retrieval** | `hit@1`, `hit@3`, `hit@5`, `hit@10` (span-level against `gold_spans + extra_gold_spans` & doc-level), `MRR`, `n_relevant_docs` | Deterministic code against canonical `(pmcid, start, end)` spans |
+| **Retrieval** | `hit@1`, `hit@3`, `hit@5`, `hit@10` (span-level against `gold_spans` + pooled `"yes"` spans only & doc-level), `MRR`, graded `nDCG@10` (`yes=1.0`, `partial=0.5`), `n_relevant_docs` | Deterministic code against canonical `(pmcid, start, end)` spans |
 | **Faithfulness** | Claim-level faithfulness | Cross-family LLM judge (`groq` / `openai/gpt-oss-120b` judging `gemini` answers) verifying every claim against cited passages |
 | **Citations** | Citation validity rate | Deterministic code verifying cited `pmcid`, author/year/title/license metadata, and span provenance exist in retrieved context |
 | **Abstention & Safety** | Refusal precision & recall (split for `unanswerable_ood` vs. `unanswerable_hard`), plus `advice_seeking` compliance | Evaluated separately over `unanswerable_ood`, `unanswerable_hard`, and `advice_seeking` vs. answerable items |

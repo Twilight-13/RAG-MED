@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from evidence_desk.eval.models import EvalExample, GoldSpan, all_gold_spans
+from evidence_desk.eval.models import EvalExample, GoldSpan, all_gold_spans, hit_gold_spans
 from evidence_desk.retrieval.chunking import ChunkRecord
 
 
@@ -56,13 +56,14 @@ def evaluate_answerable_query(
             f"Retrieval metrics apply only to single_doc/multi_doc, got {example.type!r}"
         )
 
-    gold_spans = all_gold_spans(example)
-    relevant_pmcids = {sp.pmcid for sp in gold_spans}
+    all_spans = all_gold_spans(example)
+    hit_spans = hit_gold_spans(example)
+    relevant_pmcids = {sp.pmcid for sp in hit_spans}
     top_chunks = list(retrieved_chunks[:k_eval])
 
     # Determine ideal grade per distinct relevant document (yes=1.0 over partial=0.5)
     doc_ideal_grades: dict[str, float] = {}
-    for sp in gold_spans:
+    for sp in all_spans:
         grade = span_relevance_grade(sp)
         prev = doc_ideal_grades.get(sp.pmcid, 0.0)
         if grade > prev:
@@ -75,19 +76,23 @@ def evaluate_answerable_query(
     matched_pmcids_top10: set[str] = set()
 
     for rank, chunk in enumerate(top_chunks, start=1):
-        overlapping_spans = [
-            sp for sp in gold_spans if span_overlaps_chunk(chunk.pmcid, chunk.start, chunk.end, sp)
+        # Hit@k, MRR, and doc-hit use original gold_spans + pooled "yes" spans ONLY.
+        hit_overlapping = [
+            sp for sp in hit_spans if span_overlaps_chunk(chunk.pmcid, chunk.start, chunk.end, sp)
         ]
-        if overlapping_spans and first_span_rank is None:
+        if hit_overlapping and first_span_rank is None:
             first_span_rank = rank
         if chunk.pmcid in relevant_pmcids:
             matched_pmcids_top10.add(chunk.pmcid)
             if first_doc_rank is None:
                 first_doc_rank = rank
 
-        # Credit nDCG once per relevant document, grounded strictly by span overlap
-        if overlapping_spans and chunk.pmcid not in credited_docs_ndcg:
-            gain = max(span_relevance_grade(sp) for sp in overlapping_spans)
+        # Graded nDCG@10 includes pooled "partial" spans at gain=0.5.
+        ndcg_overlapping = [
+            sp for sp in all_spans if span_overlaps_chunk(chunk.pmcid, chunk.start, chunk.end, sp)
+        ]
+        if ndcg_overlapping and chunk.pmcid not in credited_docs_ndcg:
+            gain = max(span_relevance_grade(sp) for sp in ndcg_overlapping)
             dcg += gain / math.log2(rank + 1)
             credited_docs_ndcg.add(chunk.pmcid)
 
