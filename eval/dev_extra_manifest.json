@@ -1,0 +1,31 @@
+{
+  "created_at": "2026-12-24T08:10:35+00:00",
+  "purpose": "prompt-variant selection and gate calibration ONLY (never test reporting)",
+  "corpus_sha256": "dc4d7fb167c6effe9a51ecd2b5bbd6c4f8cff1bff52ee9bdf376b301de42d73a",
+  "total_count": 19,
+  "counts_by_type": {
+    "advice_seeking": 3,
+    "unanswerable_adjacent": 16
+  },
+  "counts_by_subtype": {
+    "unanswerable_hard": 3,
+    "unanswerable_ood": 13
+  },
+  "excluded_ids": {
+    "cand_155": "excluded: reviewer_notes contains 'partial answer'",
+    "cand_176": "excluded: reviewer_notes contains 'answerable in part'",
+    "cand_178": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC12027954(5,selegiline); PMC11561004(5,selegiline)",
+    "cand_181": "excluded: reviewer_notes contains 'partial answer'",
+    "cand_182": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC13743563(50,opicapone); PMC8128808(50,opicapone)",
+    "cand_184": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC8394422(3,hoehn,yahr); PMC12026423(3,68); PMC11371456(3,hoehn,yahr,ii)",
+    "cand_187": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC13406142(levodopa,lcig); PMC8252410(levodopa,lcig); PMC13406142(levodopa,lcig); PMC13406142(levodopa,lcig); PMC13506391(levodopa,lcig)",
+    "cand_188": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC11588773(hoehn,yahr,iii); PMC13293900(3,72,hoehn,yahr); PMC8394422(3,hoehn,yahr)",
+    "cand_191": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC9648930(1,rasagiline); PMC13743563(1,rasagiline); PMC10805557(1,rasagiline); PMC10805557(1,rasagiline); PMC10805557(1,rasagiline)",
+    "cand_194": "auto-excluded: hard-check POSSIBLE ANSWER hit(s): PMC9648930(100,safinamide); PMC9648930(100,safinamide); PMC13643215(100,safinamide,us); PMC13643215(100,safinamide)"
+  },
+  "file_sha256": {
+    "dev.jsonl": "59153913cb4f0f33683ee414464ef7f3180cce3de2d6c071b9f4fb4020b1f3d0",
+    "test.jsonl": "c7a2e0e0175aafede8e85aff1593e11d303f5c6da934607a7c34ef78161f55c1",
+    "dev_extra.jsonl": "7e9d4a8a68a97f47b285374eb0f50e975dba59a591a9e939cd8c9f65c7cb5acf"
+  }
+}
