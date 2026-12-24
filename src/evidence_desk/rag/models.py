@@ -75,5 +75,10 @@ class RAGResponse(BaseModel):
     sentence_count: int = 0
     cited_sentence_count: int = 0
     sentence_citation_coverage: float = 0.0
+    raw_sentence_count: int = 0
+    raw_cited_sentence_count: int = 0
+    raw_sentence_citation_coverage: float = 0.0
+    removed_uncited_sentences: int = 0
+    strict_rendered_refusal: bool = False
     gate_blocked: bool = False
     invalid_for_eval: bool = False

@@ -37,6 +37,9 @@ def _append_query_log(log_path: Path, response: RAGResponse) -> None:
         "raw_citation_count": response.raw_citation_count,
         "valid_citation_count": response.valid_citation_count,
         "sentence_citation_coverage": response.sentence_citation_coverage,
+        "raw_sentence_citation_coverage": response.raw_sentence_citation_coverage,
+        "removed_uncited_sentences": response.removed_uncited_sentences,
+        "strict_rendered_refusal": response.strict_rendered_refusal,
         "flags": response.flags,
         "top1_dense_cosine": response.top1_dense_cosine,
         "prompt_tokens": response.prompt_tokens,
@@ -204,6 +207,11 @@ def answer_question(
         sentence_count=verified.sentence_count,
         cited_sentence_count=verified.cited_sentence_count,
         sentence_citation_coverage=verified.sentence_citation_coverage,
+        raw_sentence_count=verified.raw_sentence_count,
+        raw_cited_sentence_count=verified.raw_cited_sentence_count,
+        raw_sentence_citation_coverage=verified.raw_sentence_citation_coverage,
+        removed_uncited_sentences=verified.removed_uncited_sentences,
+        strict_rendered_refusal=verified.strict_rendered_refusal,
         invalid_for_eval=invalid_for_eval,
     )
     if log_query:

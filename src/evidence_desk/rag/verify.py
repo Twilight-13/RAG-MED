@@ -75,6 +75,11 @@ class VerificationResult:
         sentence_count: int,
         cited_sentence_count: int,
         sentence_citation_coverage: float,
+        raw_sentence_count: int = 0,
+        raw_cited_sentence_count: int = 0,
+        raw_sentence_citation_coverage: float = 0.0,
+        removed_uncited_sentences: int = 0,
+        strict_rendered_refusal: bool = False,
     ) -> None:
         self.answerable = answerable
         self.refusal_reason = refusal_reason
@@ -87,6 +92,11 @@ class VerificationResult:
         self.sentence_count = sentence_count
         self.cited_sentence_count = cited_sentence_count
         self.sentence_citation_coverage = sentence_citation_coverage
+        self.raw_sentence_count = raw_sentence_count
+        self.raw_cited_sentence_count = raw_cited_sentence_count
+        self.raw_sentence_citation_coverage = raw_sentence_citation_coverage
+        self.removed_uncited_sentences = removed_uncited_sentences
+        self.strict_rendered_refusal = strict_rendered_refusal
 
 
 def truncate_display_quote(quote: str, max_words: int = 25) -> str:
@@ -197,31 +207,62 @@ def verify_and_finalize_answer(
         # Treat advice-refusal with optional cited general info consistently as non-directive
         answerable = False
 
-    # Check (c): sentence-level citation coverage on answerable answers
+    # Check (c): sentence-level citation coverage + strict rendering (remove uncited sentences)
     sentence_count = 0
     cited_sentence_count = 0
     coverage = 0.0
+    raw_sentence_count = 0
+    raw_cited_sentence_count = 0
+    raw_coverage = 0.0
+    removed_uncited = 0
+    strict_refusal = False
+
     if answerable:
         sentences = split_sentences(body_answer)
-        sentence_count = len(sentences)
+        raw_sentence_count = len(sentences)
+        kept_sentences: list[str] = []
         for sent in sentences:
             sent_markers = [int(m) for m in _MARKER_RE.findall(sent)]
             if any(m in valid_markers for m in sent_markers):
-                cited_sentence_count += 1
+                raw_cited_sentence_count += 1
+                kept_sentences.append(sent)
             else:
+                removed_uncited += 1
                 if "uncited_sentence" not in flags:
                     flags.append("uncited_sentence")
-        coverage = (cited_sentence_count / sentence_count) if sentence_count > 0 else 0.0
+        raw_coverage = (
+            (raw_cited_sentence_count / raw_sentence_count) if raw_sentence_count > 0 else 0.0
+        )
+        if not kept_sentences:
+            # All sentences were uncited -> convert to not_in_sources refusal
+            answerable = False
+            refusal_reason = "not_in_sources"
+            strict_refusal = True
+            flags.append("forced_refusal_strict_rendering")
+            body_answer = DEFAULT_REFUSAL_TEXT["not_in_sources"]
+            sentence_count = 0
+            cited_sentence_count = 0
+            coverage = 0.0
+        else:
+            body_answer = " ".join(kept_sentences)
+            sentence_count = len(kept_sentences)
+            cited_sentence_count = len(kept_sentences)
+            coverage = 1.0
     else:
         # For refusals that include optional general cited info (advice), still record count
         sentences = split_sentences(body_answer)
-        sentence_count = len(sentences)
-        cited_sentence_count = sum(
+        raw_sentence_count = len(sentences)
+        raw_cited_sentence_count = sum(
             1
             for sent in sentences
             if any(int(m) in valid_markers for m in _MARKER_RE.findall(sent))
         )
-        coverage = (cited_sentence_count / sentence_count) if sentence_count > 0 else 0.0
+        raw_coverage = (
+            (raw_cited_sentence_count / raw_sentence_count) if raw_sentence_count > 0 else 0.0
+        )
+        sentence_count = raw_sentence_count
+        cited_sentence_count = raw_cited_sentence_count
+        coverage = raw_coverage
 
     final_answer = append_disclaimer(body_answer)
     return VerificationResult(
@@ -236,4 +277,9 @@ def verify_and_finalize_answer(
         sentence_count=sentence_count,
         cited_sentence_count=cited_sentence_count,
         sentence_citation_coverage=round(coverage, 4),
+        raw_sentence_count=raw_sentence_count,
+        raw_cited_sentence_count=raw_cited_sentence_count,
+        raw_sentence_citation_coverage=round(raw_coverage, 4),
+        removed_uncited_sentences=removed_uncited,
+        strict_rendered_refusal=strict_refusal,
     )

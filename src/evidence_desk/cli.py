@@ -320,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     ft_cmd.add_argument("--out-dir", type=Path, default=Path("docs/results"))
     ft_cmd.add_argument("--smoke", action="store_true")
     ft_cmd.add_argument("--force", action="store_true")
+    ft_cmd.add_argument("--paraphrased-only", action="store_true")
     ft_cmd.add_argument("--bootstrap-resamples", type=int, default=1000)
     ft_cmd.add_argument("--seed", type=int, default=42)
 
@@ -364,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate RAG answer quality and refusal across prompt variants.",
     )
     ea_cmd.add_argument("--split", choices=["dev", "test"], default="dev")
-    ea_cmd.add_argument("--variant", choices=["A", "B", "C", "all"], default=None)
+    ea_cmd.add_argument("--variant", choices=["A", "B", "C", "D", "all"], default=None)
     ea_cmd.add_argument("--eval-file", type=Path, default=None)
     ea_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
     ea_cmd.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
@@ -874,6 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_results_dir=args.out_dir,
                 is_smoke=args.smoke,
                 force=args.force,
+                paraphrased_only=args.paraphrased_only,
                 bootstrap_resamples=args.bootstrap_resamples,
                 seed=args.seed,
             )
@@ -911,6 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             pairs = [(Path("eval/test.jsonl"), args.out or Path("eval/test_paraphrased.jsonl"))]
 
+        summaries_v2 = []
         with LLMClient(llm_cfg) as llm_client:
             for src_path, dst_path in pairs:
                 try:
@@ -925,17 +928,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (FileNotFoundError, RuntimeError, ValueError) as exc:
                     print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
                     return 2
+                summaries_v2.append(p_summary)
                 print(
-                    f"[run_id={run_id}] Paraphrased {p_summary.input_path} -> "
-                    f"{p_summary.output_path} | total={p_summary.total_rows} "
-                    f"answerable={p_summary.answerable_rows} "
+                    f"[run_id={run_id}] Paraphrased v{p_summary.paraphrase_version} "
+                    f"{p_summary.input_path} -> {p_summary.output_path} | "
+                    f"total={p_summary.total_rows} answerable={p_summary.answerable_rows} "
                     f"verified={p_summary.paraphrased_verified} "
                     f"fallback_original={p_summary.fallback_kept_original} "
+                    f"rejections={p_summary.rejection_counts_by_type} "
                     f"stopped_due_to_budget={p_summary.stopped_due_to_budget}"
                 )
                 if p_summary.stopped_due_to_budget:
                     print(f"  stop_reason={p_summary.stop_reason}")
                     break
+        if summaries_v2 and all(not s.stopped_due_to_budget for s in summaries_v2):
+            from evidence_desk.eval.paraphrase import (
+                write_paraphrase_manifest_v2,
+                write_paraphrase_review_md,
+            )
+
+            write_paraphrase_manifest_v2(summaries=summaries_v2)
+            rev_md = write_paraphrase_review_md(
+                original_files=[s.input_path for s in summaries_v2],
+                paraphrased_files=[s.output_path for s in summaries_v2],
+            )
+            print(f"[run_id={run_id}] Wrote v2 review sheet: {rev_md}")
         return 0
 
     if args.command == "adopt-selected":

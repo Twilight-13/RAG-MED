@@ -274,12 +274,26 @@ def _summarize_variant_records(
     cit_validity = (valid_cits / raw_cits) if raw_cits > 0 else 1.0
     cv_lo, cv_hi = wilson_interval(valid_cits, raw_cits)
 
-    total_sents = sum(int(r.get("sentence_count", 0)) for r in ans_rows if not r.get("refused"))
-    cited_sents = sum(
-        int(r.get("cited_sentence_count", 0)) for r in ans_rows if not r.get("refused")
+    raw_total_sents = sum(
+        int(r.get("raw_sentence_count", r.get("sentence_count", 0)))
+        for r in ans_rows
+        if not r.get("refused") or bool(r.get("strict_rendered_refusal", False))
     )
-    sent_cov = (cited_sents / total_sents) if total_sents > 0 else 0.0
-    sc_lo, sc_hi = wilson_interval(cited_sents, total_sents)
+    raw_cited_sents = sum(
+        int(r.get("raw_cited_sentence_count", r.get("cited_sentence_count", 0)))
+        for r in ans_rows
+        if not r.get("refused") or bool(r.get("strict_rendered_refusal", False))
+    )
+    raw_sent_cov = (raw_cited_sents / raw_total_sents) if raw_total_sents > 0 else 0.0
+    removed_sents = sum(int(r.get("removed_uncited_sentences", 0)) for r in ans_rows)
+    removed_sent_rate = (removed_sents / raw_total_sents) if raw_total_sents > 0 else 0.0
+    strict_ref_count = sum(1 for r in ans_rows if bool(r.get("strict_rendered_refusal", False)))
+    strict_ref_rate = (strict_ref_count / len(ans_rows)) if ans_rows else 0.0
+
+    sc_lo, sc_hi = wilson_interval(raw_cited_sents, raw_total_sents)
+    total_sents = raw_total_sents
+    cited_sents = raw_cited_sents
+    sent_cov = raw_sent_cov
 
     faith_scores = [
         float(r["faithfulness_score"])
@@ -339,6 +353,11 @@ def _summarize_variant_records(
         "faithfulness_n": len(faith_scores),
         "correctness_mean": round(corr_mean, 4),
         "correctness_n": len(corr_scores),
+        "raw_sentence_citation_coverage": round(raw_sent_cov, 4),
+        "removed_uncited_sentences": removed_sents,
+        "removed_sentence_rate": round(removed_sent_rate, 4),
+        "strict_rendered_refusal_count": strict_ref_count,
+        "strict_rendered_refusal_rate": round(strict_ref_rate, 4),
         "false_refusal_rate": refusal["false_refusal_rate"],
         "unanswerable_refusal_recall": refusal["unanswerable_pooled"]["refusal_recall"],
         "refusal": refusal,
@@ -653,6 +672,11 @@ def run_answer_evaluation(
                     "sentence_count": resp.sentence_count,
                     "cited_sentence_count": resp.cited_sentence_count,
                     "sentence_citation_coverage": resp.sentence_citation_coverage,
+                    "raw_sentence_count": resp.raw_sentence_count,
+                    "raw_cited_sentence_count": resp.raw_cited_sentence_count,
+                    "raw_sentence_citation_coverage": resp.raw_sentence_citation_coverage,
+                    "removed_uncited_sentences": resp.removed_uncited_sentences,
+                    "strict_rendered_refusal": resp.strict_rendered_refusal,
                     "citations": [c.model_dump() for c in resp.citations],
                     "total_ms": resp.timings_ms.get("total_ms", 0.0),
                     "llm_ms": resp.timings_ms.get("llm_ms", 0.0),

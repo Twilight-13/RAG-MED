@@ -1,13 +1,13 @@
-generated_at: '2026-12-24T08:40:47+00:00'
+generated_at: '2026-12-24T14:18:48+00:00'
 dev_file_sha256: 59153913cb4f0f33683ee414464ef7f3180cce3de2d6c071b9f4fb4020b1f3d0
 dev_extra_file_sha256: 7e9d4a8a68a97f47b285374eb0f50e975dba59a591a9e939cd8c9f65c7cb5acf
 dev_extra_count: 19
 min_answerable_pass_rate: 0.95
-threshold: 0.83361
+threshold: 0.833609
 enabled: false
 answerable_total: 22
-answerable_passed: 20
-answerable_blocked: 2
+answerable_passed: 21
+answerable_blocked: 1
 ood_total: 15
 ood_blocked: 15
 hard_total: 6

@@ -779,12 +779,13 @@ def run_final_test_pipeline(
     out_results_dir: Path = Path("docs/results"),
     is_smoke: bool = False,
     force: bool = False,
+    paraphrased_only: bool = False,
     bootstrap_resamples: int = 1000,
     seed: int = 42,
     embedder_override: Embedder | None = None,
     reranker_override: Reranker | None = None,
 ) -> dict[str, Any]:
-    """Run final test once on baseline, selected winner, and runner-up with a hash lock."""
+    """Run final test once (or one logged paraphrased_only v2 refresh asserting originals)."""
     resolved_eval = eval_file_path or (
         Path("eval/smoke.jsonl") if is_smoke else Path("eval/test.jsonl")
     )
@@ -811,15 +812,28 @@ def run_final_test_pipeline(
     prior_lock: dict[str, Any] | None = None
     if resolved_lock.exists():
         prior_lock = json.loads(resolved_lock.read_text(encoding="utf-8"))
-        if not force:
+        if paraphrased_only:
+            logger.warning(
+                "Final test PARAPHRASED_ONLY v2 refresh",
+                extra={
+                    "lock_path": str(resolved_lock),
+                    "reason": "instrument defect in v1 paraphrase set",
+                },
+            )
+        elif not force:
             raise RuntimeError(
                 f"Final test lock '{resolved_lock}' already exists "
                 f"(eval_sha256={prior_lock.get('eval_file_sha256')}). "
                 "Held-out test runs are one-shot; pass `--force` to override (logged)."
             )
-        logger.warning(
-            "Final test lock overridden via --force",
-            extra={"lock_path": str(resolved_lock), "eval_file": str(resolved_eval)},
+        else:
+            logger.warning(
+                "Final test lock overridden via --force",
+                extra={"lock_path": str(resolved_lock), "eval_file": str(resolved_eval)},
+            )
+    elif paraphrased_only:
+        raise FileNotFoundError(
+            f"PARAPHRASED_ONLY requires an existing lock file '{resolved_lock}'."
         )
 
     sel_raw = yaml.safe_load(selected_yaml_path.read_text(encoding="utf-8")) or {}
@@ -859,7 +873,11 @@ def run_final_test_pipeline(
         else None
     )
 
-    stage_name = "smoke_final_test" if is_smoke else "final_test"
+    stage_name = (
+        ("smoke_final_test_v2" if is_smoke else "final_test_v2")
+        if paraphrased_only
+        else ("smoke_final_test" if is_smoke else "final_test")
+    )
     split_name = "smoke" if is_smoke else "test"
     results, trace = _run_batch(
         stage=stage_name,
@@ -883,11 +901,49 @@ def run_final_test_pipeline(
         paraphrased_file_path=resolved_para,
     )
 
+    if paraphrased_only and prior_lock is not None:
+        locked_orig = prior_lock.get("original_metrics", {})
+        if not locked_orig:
+            # Backfill comparison from results.json['stages']['final_test'] if lock predated Step 5c
+            rjson_path = out_results_dir / "results.json"
+            if rjson_path.exists():
+                prev_stage = "smoke_final_test" if is_smoke else "final_test"
+                prev_runs = (
+                    json.loads(rjson_path.read_text(encoding="utf-8"))
+                    .get("stages", {})
+                    .get(prev_stage, {})
+                    .get("runs", [])
+                )
+                locked_orig = {
+                    str(run["config_id"]): {
+                        "span_mrr": run["metrics"]["span_mrr"]["mean"],
+                        "span_hit_at_10": run["metrics"]["span_hit_at_10"]["mean"],
+                    }
+                    for run in prev_runs
+                    if "config_id" in run and "metrics" in run
+                }
+        for res in results:
+            cid = res.config.config_id
+            if cid not in locked_orig:
+                continue
+            exp_mrr = float(locked_orig[cid]["span_mrr"])
+            got_mrr = float(res.metric_summaries["span_mrr"]["mean"])
+            exp_h10 = float(locked_orig[cid]["span_hit_at_10"])
+            got_h10 = float(res.metric_summaries["span_hit_at_10"]["mean"])
+            if abs(got_mrr - exp_mrr) > 1e-4 or abs(got_h10 - exp_h10) > 1e-4:
+                raise AssertionError(
+                    f"PARAPHRASED_ONLY original-metric mismatch for '{cid}': "
+                    f"span_mrr got={got_mrr:.4f} expected={exp_mrr:.4f}, "
+                    f"span_hit@10 got={got_h10:.4f} expected={exp_h10:.4f}"
+                )
+
     git_sha, git_dirty = _get_git_info()
     lock_payload: dict[str, Any] = {
         "locked_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "smoke_only": is_smoke,
         "forced": force,
+        "paraphrased_only": paraphrased_only,
+        "refresh_reason": ("instrument defect in v1 paraphrase set" if paraphrased_only else ""),
         "eval_file": str(resolved_eval),
         "eval_file_sha256": results[0].eval_file_sha256,
         "corpus_sha256": corpus_sha256,
@@ -895,6 +951,13 @@ def run_final_test_pipeline(
         "git_dirty": git_dirty,
         "winner_config_id": trace.winner_config_id,
         "mlflow_run_ids": {r.config.config_id: r.mlflow_run_id for r in results},
+        "original_metrics": {
+            r.config.config_id: {
+                "span_mrr": r.metric_summaries["span_mrr"]["mean"],
+                "span_hit_at_10": r.metric_summaries["span_hit_at_10"]["mean"],
+            }
+            for r in results
+        },
     }
     if prior_lock is not None:
         history = list(prior_lock.get("previous_locks", []))

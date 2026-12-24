@@ -18,6 +18,7 @@ INCLUDE_BASE ?=
 BUILD_MISSING ?=
 RERUN_STAGE ?=
 FORCE ?=
+PARAPHRASED_ONLY ?=
 SPLIT ?= all
 VARIANT ?=
 PARAPHRASED_FILE ?=
@@ -88,7 +89,7 @@ run-stages:
 	"$(VENV_PYTHON)" -m evidence_desk run-stages $(if $(SMOKE),--smoke,) $(if $(INCLUDE_BASE),--include-base,) $(if $(BUILD_MISSING),--build-missing,) $(if $(RERUN_STAGE),--rerun-stage "$(RERUN_STAGE)",) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)
 
 run-final-test:
-	"$(VENV_PYTHON)" -m evidence_desk run-final-test $(if $(SMOKE),--smoke,) $(if $(FORCE),--force,) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)
+	"$(VENV_PYTHON)" -m evidence_desk run-final-test $(if $(SMOKE),--smoke,) $(if $(FORCE),--force,) $(if $(PARAPHRASED_ONLY),--paraphrased-only,) $(if $(PARAPHRASED_FILE),--paraphrased-file "$(PARAPHRASED_FILE)",)
 
 eval-paraphrase:
 	"$(VENV_PYTHON)" -m evidence_desk eval-paraphrase --split "$(SPLIT)"

@@ -512,14 +512,17 @@ def test_paraphrase_generation_and_budget_resume_offline(tmp_path: Path) -> None
                 "paraphrased_question": (
                     "What change in motor symptoms followed therapy in Parkinson disease?"
                 ),
-                "avoided_terms": ["levodopa", "midodrine"],
+                "preserved_key_terms": ["levodopa", "midodrine"],
             }
             toks = 20
         else:
             payload = {
+                "key_terms_original": ["Parkinson disease"],
+                "key_terms_present": ["Parkinson disease"],
+                "key_terms_missing": [],
+                "nonstandard_substitutions": [],
                 "same_meaning": True,
-                "answerable_from_evidence": True,
-                "reason": "Same clinical question using broader wording.",
+                "answerable_from_same_evidence": True,
             }
             toks = 110  # Leaves 10 tokens (below 12-token reserve) so next item pauses
         return httpx.Response(

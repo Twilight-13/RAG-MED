@@ -210,3 +210,71 @@ def select_prompt_variant(
         "reason": reason,
         "variants": annotated,
     }
+
+
+def evaluate_variant_d_adoption(
+    summary_a: dict[str, Any],
+    summary_d: dict[str, Any],
+    *,
+    max_false_refusal_rate: float = 0.15,
+    min_citation_validity: float = 0.95,
+    min_coverage_gain: float = 0.15,
+    max_frr_increase: float = 0.05,
+) -> dict[str, Any]:
+    """Apply pre-registered Step 5c adoption rule comparing Variant D vs Variant A."""
+    d_frr = float(summary_d["false_refusal_rate"])
+    d_cit = float(summary_d["citation_validity"])
+    a_frr = float(summary_a["false_refusal_rate"])
+    a_cov = float(
+        summary_a["raw_sentence_citation_coverage"]
+        if "raw_sentence_citation_coverage" in summary_a
+        else summary_a["sentence_citation_coverage"]
+    )
+    d_cov = float(
+        summary_d["raw_sentence_citation_coverage"]
+        if "raw_sentence_citation_coverage" in summary_d
+        else summary_d["sentence_citation_coverage"]
+    )
+    a_rec = float(summary_a["unanswerable_refusal_recall"])
+    d_rec = float(summary_d["unanswerable_refusal_recall"])
+
+    cond_hard = (d_frr <= max_false_refusal_rate + 1e-12) and (
+        d_cit >= min_citation_validity - 1e-12
+    )
+    cond_cov = (d_cov - a_cov) >= (min_coverage_gain - 1e-12)
+    cond_recall = d_rec >= (a_rec - 1e-12)
+    cond_frr_delta = (d_frr - a_frr) <= (max_frr_increase + 1e-12)
+
+    adopt_d = cond_hard and cond_cov and cond_recall and cond_frr_delta
+    failed: list[str] = []
+    if not cond_hard:
+        failed.append(
+            f"hard_constraints(frr={d_frr:.3f}<={max_false_refusal_rate:.2f}, "
+            f"cit={d_cit:.3f}>={min_citation_validity:.2f})"
+        )
+    if not cond_cov:
+        failed.append(f"coverage_gain({d_cov - a_cov:+.3f} < +{min_coverage_gain:.2f})")
+    if not cond_recall:
+        failed.append(f"refusal_recall({d_rec:.3f} < {a_rec:.3f})")
+    if not cond_frr_delta:
+        failed.append(f"frr_increase({d_frr - a_frr:+.3f} > +{max_frr_increase:.2f})")
+    return {
+        "adopt": "D" if adopt_d else "A",
+        "conditions": {
+            "hard_constraints": cond_hard,
+            "coverage_gain_ge_15pp": cond_cov,
+            "refusal_recall_non_inferior": cond_recall,
+            "frr_increase_le_5pp": cond_frr_delta,
+        },
+        "deltas": {
+            "raw_coverage_delta": round(d_cov - a_cov, 4),
+            "refusal_recall_delta": round(d_rec - a_rec, 4),
+            "false_refusal_delta": round(d_frr - a_frr, 4),
+        },
+        "failed_conditions": failed,
+        "reason": (
+            "Adopted D: met all 4 pre-registered conditions."
+            if adopt_d
+            else "Kept A: failed condition(s) " + ", ".join(failed)
+        ),
+    }

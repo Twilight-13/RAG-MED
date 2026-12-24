@@ -1,14 +1,17 @@
-"""Paraphrase robustness set generator (pinned Gemini rewrite + pinned Groq Qwen check)."""
+"""Paraphrase robustness set v2 (standard medical terms preserved; Qwen checker)."""
 
 import hashlib
 import json
-import re
+import random
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
+from evidence_desk.eval.experiments import _file_sha256
 from evidence_desk.eval.models import EvalExample, all_gold_spans
 from evidence_desk.eval.smoke import load_eval_examples
 from evidence_desk.ingestion.corpus_manifest import assert_corpus_matches, load_corpus_manifest
@@ -19,61 +22,23 @@ from evidence_desk.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{3,}")
-_COMMON_MED_TERMS = frozenset(
-    {
-        "parkinson",
-        "parkinsons",
-        "disease",
-        "patients",
-        "patient",
-        "treatment",
-        "therapy",
-        "clinical",
-        "symptoms",
-        "motor",
-        "effect",
-        "effects",
-        "risk",
-        "study",
-        "studies",
-        "compared",
-        "between",
-        "with",
-        "from",
-        "that",
-        "this",
-        "these",
-        "those",
-        "what",
-        "which",
-        "when",
-        "where",
-        "after",
-        "before",
-        "during",
-        "were",
-        "been",
-        "have",
-        "more",
-        "most",
-        "than",
-        "over",
-        "into",
-        "about",
-    }
-)
+PARAPHRASE_VERSION = 2
 
 
-class _ParaphraseOut(BaseModel):
+class _ParaphraseV2Out(BaseModel):
     paraphrased_question: str
-    avoided_terms: list[str] = Field(default_factory=list)
+    preserved_key_terms: list[str] = Field(default_factory=list)
 
 
-class _ParaphraseVerifyOut(BaseModel):
+class ParaphraseCheckV2Out(BaseModel):
+    """Structured v2 checker output enforcing standard-terminology preservation."""
+
+    key_terms_original: list[str] = Field(default_factory=list)
+    key_terms_present: list[str] = Field(default_factory=list)
+    key_terms_missing: list[str] = Field(default_factory=list)
+    nonstandard_substitutions: list[str] = Field(default_factory=list)
     same_meaning: bool
-    answerable_from_evidence: bool
-    reason: str
+    answerable_from_same_evidence: bool
 
 
 @dataclass(frozen=True)
@@ -89,25 +54,26 @@ class ParaphraseSummary:
     stopped_due_to_budget: bool
     stop_reason: str = ""
     remaining_answerable: int = 0
+    paraphrase_version: int = PARAPHRASE_VERSION
+    rejection_counts_by_type: dict[str, int] = field(default_factory=dict)
 
 
-def _extract_rare_evidence_terms(question: str, evidence_quotes: list[str]) -> list[str]:
-    """Identify distinctive words shared between question and evidence quotes to avoid."""
-    q_words = {w.lower() for w in _WORD_RE.findall(question)}
-    ev_counts = Counter(w.lower() for q in evidence_quotes for w in _WORD_RE.findall(q))
-    shared = [
-        w
-        for w in sorted(q_words & set(ev_counts.keys()))
-        if w not in _COMMON_MED_TERMS and len(w) >= 5
-    ]
-    # Include rarest shared terms plus long evidence keywords
-    shared.sort(key=lambda w: (ev_counts[w], -len(w), w))
-    extra_ev = [
-        w
-        for w, _ in sorted(ev_counts.items(), key=lambda kv: (kv[1], -len(kv[0]), kv[0]))
-        if w not in _COMMON_MED_TERMS and w not in shared and len(w) >= 7
-    ]
-    return (shared + extra_ev)[:10]
+def evaluate_paraphrase_check_v2(check: ParaphraseCheckV2Out) -> tuple[bool, list[str]]:
+    """Return ``(passed, rejection_reasons)`` per pre-registered v2 checker rules.
+
+    Reject if ``key_terms_missing`` or ``nonstandard_substitutions`` is non-empty,
+    or if either ``same_meaning`` or ``answerable_from_same_evidence`` is False.
+    """
+    reasons: list[str] = []
+    if check.key_terms_missing:
+        reasons.append("key_terms_missing")
+    if check.nonstandard_substitutions:
+        reasons.append("nonstandard_substitutions")
+    if not check.same_meaning:
+        reasons.append("same_meaning_false")
+    if not check.answerable_from_same_evidence:
+        reasons.append("answerable_from_same_evidence_false")
+    return len(reasons) == 0, reasons
 
 
 def _resolve_pinned_gemini_target(llm_client: LLMClient) -> ModelTarget:
@@ -117,9 +83,9 @@ def _resolve_pinned_gemini_target(llm_client: LLMClient) -> ModelTarget:
             continue
         for cand in [chain.primary, *chain.fallbacks]:
             if cand.provider == "gemini" and "3.5-flash-lite" in cand.model:
-                return cand.model_copy(update={"temperature": 0.2, "max_tokens": 512})
+                return cand.model_copy(update={"temperature": 0.3, "max_tokens": 512})
     return ModelTarget(
-        provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2, max_tokens=512
+        provider="gemini", model="gemini-3.5-flash-lite", temperature=0.3, max_tokens=512
     )
 
 
@@ -134,16 +100,12 @@ def _resolve_pinned_qwen_target(llm_client: LLMClient) -> ModelTarget:
     raise ValueError("configs/llm.yaml must configure a Groq qwen fallback model")
 
 
-def _paraphrase_messages(
+def _paraphrase_v2_messages(
     question: str,
-    evidence_quotes: list[str],
-    rare_terms: list[str],
     prior_feedback: str = "",
 ) -> list[dict[str, str]]:
-    ev_block = "\n".join(f"- {q}" for q in evidence_quotes[:4])
-    avoid_str = ", ".join(rare_terms) if rare_terms else "(rare exact words in the evidence)"
     feedback_line = (
-        f"\nPrevious attempt failed verification ({prior_feedback}); fix that drift.\n"
+        f"\nPrevious attempt was rejected because: {prior_feedback}. Fix those issues.\n"
         if prior_feedback
         else ""
     )
@@ -151,29 +113,31 @@ def _paraphrase_messages(
         {
             "role": "system",
             "content": (
-                "You rewrite biomedical benchmark questions to test semantic retrieval "
-                "robustness. Preserve exact meaning without copying rare lexical keywords "
-                "from the evidence. Return ONLY valid JSON."
+                "You rewrite biomedical questions as a patient, caregiver, or student would type "
+                "them while preserving standard medical terminology. Return ONLY valid JSON."
             ),
         },
         {
             "role": "user",
             "content": (
-                f"Original question: {question}\n\n"
-                f"Evidence passages:\n{ev_block}\n\n"
-                f"Rare/distinctive words from evidence to AVOID reusing verbatim: {avoid_str}\n"
+                f"Original question: {question}\n"
                 f"{feedback_line}\n"
-                "Rewrite the question using plain synonyms, mechanistic descriptions, or "
-                "equivalent clinical phrasing so it preserves the EXACT meaning and remains "
-                "completely self-contained for Parkinson's disease, without mentioning any paper "
-                "or study.\n"
-                'Return JSON: {"paraphrased_question": str, "avoided_terms": [str]}'
+                "Rules:\n"
+                "1. KEEP every disease, drug, intervention, outcome, biomarker, and method name "
+                "in a standard form (abbreviation or full name allowed, e.g., FMT or fecal "
+                "microbiota transplantation, DBS or deep brain stimulation).\n"
+                "2. NEVER replace a medical term with an archaic, regional, or looser term "
+                "(e.g., never write 'shaking palsy' for Parkinson's disease).\n"
+                "3. Change ONLY sentence structure and everyday words.\n"
+                "4. Write it naturally as a patient, caregiver, or student would type it.\n"
+                "5. Keep it completely self-contained (do not mention any paper or study).\n"
+                'Return JSON: {"paraphrased_question": str, "preserved_key_terms": [str]}'
             ),
         },
     ]
 
 
-def _verify_paraphrase_messages(
+def _verify_paraphrase_v2_messages(
     original_question: str,
     paraphrased_question: str,
     evidence_quotes: list[str],
@@ -184,8 +148,9 @@ def _verify_paraphrase_messages(
         {
             "role": "system",
             "content": (
-                "You verify paraphrase faithfulness for a biomedical retrieval benchmark. "
-                "Answer STRICTLY from the provided evidence. Return ONLY valid JSON."
+                "You audit biomedical question paraphrases strictly for terminology preservation, "
+                "semantic equivalence, and answerability from the provided evidence. "
+                "Return ONLY valid JSON."
             ),
         },
         {
@@ -193,21 +158,128 @@ def _verify_paraphrase_messages(
             "content": (
                 f"Original question: {original_question}\n"
                 f"Paraphrased question: {paraphrased_question}\n"
-                f"Expected reference answer: {reference_answer}\n\n"
+                f"Reference answer: {reference_answer}\n\n"
                 f"Evidence spans:\n{ev_block}\n\n"
-                "1) Does the paraphrased question preserve the same core clinical/scientific "
-                "meaning?\n"
-                "2) Is it still directly answerable from ONLY these evidence spans?\n"
-                'Return JSON: {"same_meaning": bool, "answerable_from_evidence": bool, '
-                '"reason": "one short sentence"}'
+                "List every medical/scientific key term from Original (diseases, drugs, "
+                "interventions, outcomes, biomarkers, methods) in 'key_terms_original'. "
+                "Mark which standard forms (full name or standard abbreviation) appear in "
+                "Paraphrased ('key_terms_present') vs are missing ('key_terms_missing'). "
+                "List ANY archaic, regional, colloquial, or looser substitutions in "
+                "'nonstandard_substitutions' (e.g., 'shaking palsy' for Parkinson's disease). "
+                "Set 'same_meaning' and 'answerable_from_same_evidence' strictly.\n"
+                "Return JSON: "
+                '{"key_terms_original": [str], "key_terms_present": [str], '
+                '"key_terms_missing": [str], "nonstandard_substitutions": [str], '
+                '"same_meaning": bool, "answerable_from_same_evidence": bool}'
             ),
         },
     ]
 
 
 def _state_key(ex_id: str, question: str) -> str:
-    digest = hashlib.sha256(f"{ex_id}\n{question}".encode()).hexdigest()[:16]
-    return f"{ex_id}:{digest}"
+    digest = hashlib.sha256(f"v{PARAPHRASE_VERSION}\n{ex_id}\n{question}".encode()).hexdigest()[:16]
+    return f"{ex_id}:v{PARAPHRASE_VERSION}:{digest}"
+
+
+def _format_rejection_feedback(check: ParaphraseCheckV2Out, reasons: list[str]) -> str:
+    parts: list[str] = []
+    if check.key_terms_missing:
+        parts.append(f"missing key terms: {', '.join(check.key_terms_missing)}")
+    if check.nonstandard_substitutions:
+        parts.append(f"nonstandard substitutions: {', '.join(check.nonstandard_substitutions)}")
+    if not check.same_meaning:
+        parts.append("meaning shifted")
+    if not check.answerable_from_same_evidence:
+        parts.append("not answerable from the same evidence")
+    return "; ".join(parts) if parts else ", ".join(reasons)
+
+
+def write_paraphrase_review_md(
+    *,
+    original_files: list[Path],
+    paraphrased_files: list[Path],
+    out_md_path: Path = Path("eval/paraphrase_review_v2.md"),
+    sample_size: int = 15,
+    seed: int = 42,
+) -> Path:
+    """Write 15 random original-to-paraphrase v2 pairs (fixed seed) for manual approval."""
+    pairs: list[tuple[str, str, str, str, str]] = []
+    for orig_p, para_p in zip(original_files, paraphrased_files, strict=True):
+        if not orig_p.exists() or not para_p.exists():
+            continue
+        orig_rows = {ex.id: ex for ex in load_eval_examples(orig_p)}
+        para_rows = load_eval_examples(para_p)
+        for pex in para_rows:
+            if pex.type not in {"single_doc", "multi_doc"}:
+                continue
+            oex = orig_rows.get(pex.id)
+            if oex is None:
+                continue
+            pairs.append((orig_p.stem, pex.id, pex.type, oex.question, pex.question))
+
+    rng = random.Random(seed)
+    chosen = rng.sample(pairs, k=min(sample_size, len(pairs)))
+    lines = [
+        "# Paraphrase v2 Manual Review Sheet\n",
+        f"- **Version:** `{PARAPHRASE_VERSION}` | **Seed:** `{seed}` | "
+        f"**Sampled:** `{len(chosen)}` of `{len(pairs)}` answerable pairs",
+        "- Confirm standard medical terms are preserved and meaning is unchanged.\n",
+    ]
+    for idx, (split_name, qid, qtype, orig_q, para_q) in enumerate(chosen, start=1):
+        lines.append(f"## {idx}. `{qid}` (`{split_name}`, `{qtype}`)\n")
+        lines.append(f"- **ORIG:** {orig_q}")
+        lines.append(f"- **PARA:** {para_q}\n")
+    out_md_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_md_path.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    tmp.replace(out_md_path)
+    return out_md_path
+
+
+def verify_unchanged_ids_and_spans(original_path: Path, paraphrased_path: Path) -> None:
+    """Confirm paraphrase JSONL preserves exact example IDs and gold spans."""
+    orig = load_eval_examples(original_path)
+    para = load_eval_examples(paraphrased_path)
+    if [ex.id for ex in orig] != [ex.id for ex in para]:
+        raise ValueError(f"ID mismatch between {original_path} and {paraphrased_path}")
+    for oex, pex in zip(orig, para, strict=True):
+        if oex.gold_spans != pex.gold_spans or oex.extra_gold_spans != pex.extra_gold_spans:
+            raise ValueError(f"Gold span mismatch for {oex.id} in {paraphrased_path}")
+
+
+def write_paraphrase_manifest_v2(
+    *,
+    summaries: list[ParaphraseSummary],
+    out_manifest_path: Path = Path("eval/paraphrase_manifest_v2.json"),
+) -> dict[str, Any]:
+    """Write paraphrase v2 manifest with version, hashes, counts, and rejection breakdown."""
+    files_info: dict[str, Any] = {}
+    agg_rejections: Counter[str] = Counter()
+    for s in summaries:
+        verify_unchanged_ids_and_spans(s.input_path, s.output_path)
+        agg_rejections.update(s.rejection_counts_by_type)
+        files_info[s.output_path.name] = {
+            "source_file": s.input_path.name,
+            "source_sha256": _file_sha256(s.input_path),
+            "output_sha256": _file_sha256(s.output_path),
+            "total_rows": s.total_rows,
+            "answerable_rows": s.answerable_rows,
+            "paraphrased_verified": s.paraphrased_verified,
+            "fallback_kept_original": s.fallback_kept_original,
+            "rejection_counts_by_type": dict(sorted(s.rejection_counts_by_type.items())),
+            "ids_and_gold_spans_unchanged": True,
+        }
+    manifest = {
+        "created_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+        "paraphrase_version": PARAPHRASE_VERSION,
+        "files": files_info,
+        "rejection_counts_by_type": dict(sorted(agg_rejections.items())),
+    }
+    out_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_manifest_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    tmp.replace(out_manifest_path)
+    return manifest
 
 
 def generate_paraphrase_set(
@@ -220,11 +292,7 @@ def generate_paraphrase_set(
     state_path: Path | None = None,
     bypass_cache: bool = False,
 ) -> ParaphraseSummary:
-    """Rewrite answerable questions without rare evidence words and verify via Groq Qwen.
-
-    Pinned Gemini 3.5 Flash-Lite performs the rewrite; pinned Groq Qwen checks
-    answerability against the original evidence. Gold spans stay identical.
-    """
+    """Rewrite answerable questions (v2: standard terms preserved) and verify via Groq Qwen."""
     if not eval_file_path.exists():
         raise FileNotFoundError(
             f"Eval file not found: {eval_file_path}. "
@@ -238,10 +306,10 @@ def generate_paraphrase_set(
     qwen_target = _resolve_pinned_qwen_target(llm_client)
 
     resolved_state = state_path or (
-        Path("data/cache/eval") / f"paraphrase_{eval_file_path.stem}.jsonl"
+        Path("data/cache/eval") / f"paraphrase_v{PARAPHRASE_VERSION}_{eval_file_path.stem}.jsonl"
     )
     resolved_state.parent.mkdir(parents=True, exist_ok=True)
-    cached_by_key: dict[str, dict[str, object]] = {}
+    cached_by_key: dict[str, dict[str, Any]] = {}
     if resolved_state.exists() and not bypass_cache:
         for line in resolved_state.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
@@ -257,6 +325,7 @@ def generate_paraphrase_set(
     answerable_total = sum(1 for ex in examples if ex.type in {"single_doc", "multi_doc"})
     verified_count = 0
     fallback_count = 0
+    rejection_counts: Counter[str] = Counter()
     stopped_due_to_budget = False
     stop_reason = ""
     processed_answerable = 0
@@ -277,6 +346,8 @@ def generate_paraphrase_set(
                 new_q = str(saved["question"])
                 note = str(saved["judge_note"])
                 flags = list(saved.get("flags", ex.flags))
+                for r_key, r_val in dict(saved.get("rejections", {})).items():
+                    rejection_counts[str(r_key)] += int(r_val)
                 if saved.get("verified", False):
                     verified_count += 1
                 else:
@@ -288,59 +359,69 @@ def generate_paraphrase_set(
                 continue
 
             evidence_quotes = list(dict.fromkeys(sp.quote for sp in all_gold_spans(ex)))
-            rare_terms = _extract_rare_evidence_terms(ex.question, evidence_quotes)
-
             rewritten_q = ""
-            verify_reason = ""
             passed = False
             feedback = ""
-            for attempt in range(2):
-                p_out, p_resp = llm_client.complete_json_target(
+            item_rejections: Counter[str] = Counter()
+            checker_model = qwen_target.model
+
+            for _attempt in range(2):
+                p_out, _p_resp = llm_client.complete_json_target(
                     "answerer",
                     gemini_target,
-                    _paraphrase_messages(ex.question, evidence_quotes, rare_terms, feedback),
-                    _ParaphraseOut,
-                    temperature=0.2 if attempt == 0 else 0.4,
+                    _paraphrase_v2_messages(ex.question, feedback),
+                    _ParaphraseV2Out,
+                    temperature=0.3,
                     bypass_cache=bypass_cache,
                 )
                 cand_q = p_out.paraphrased_question.strip()
                 if not cand_q:
+                    item_rejections["empty_output"] += 1
                     feedback = "empty paraphrase output"
                     continue
                 v_out, v_resp = llm_client.complete_json_target(
                     "judge",
                     qwen_target,
-                    _verify_paraphrase_messages(
+                    _verify_paraphrase_v2_messages(
                         ex.question, cand_q, evidence_quotes, ex.reference_answer
                     ),
-                    _ParaphraseVerifyOut,
+                    ParaphraseCheckV2Out,
+                    temperature=0.0,
                     bypass_cache=bypass_cache,
                 )
-                if v_out.same_meaning and v_out.answerable_from_evidence:
+                checker_model = v_resp.model
+                ok, reasons = evaluate_paraphrase_check_v2(v_out)
+                if ok:
                     rewritten_q = cand_q
-                    verify_reason = v_out.reason.strip()
                     passed = True
                     break
-                feedback = v_out.reason.strip() or "verification rejected answerability/equivalence"
+                for r_code in reasons:
+                    item_rejections[r_code] += 1
+                feedback = _format_rejection_feedback(v_out, reasons)
 
+            rejection_counts.update(item_rejections)
             if passed:
                 verified_count += 1
                 new_flags = list(ex.flags)
-                note = f"paraphrase_verified ({v_resp.model}): {verify_reason}"
+                note = f"paraphrase_v{PARAPHRASE_VERSION}_verified ({checker_model})"
                 final_q = rewritten_q
             else:
                 fallback_count += 1
-                new_flags = list(dict.fromkeys([*ex.flags, "paraphrase_fallback_original"]))
-                note = f"paraphrase_rejected_kept_original: {feedback}"
+                new_flags = list(
+                    dict.fromkeys([*ex.flags, "fallback_original", "paraphrase_v2_fallback"])
+                )
+                note = f"paraphrase_v{PARAPHRASE_VERSION}_fallback_original: {feedback}"
                 final_q = ex.question
 
             state_rec = {
                 "key": s_key,
                 "id": ex.id,
+                "paraphrase_version": PARAPHRASE_VERSION,
                 "question": final_q,
                 "judge_note": note,
                 "flags": new_flags,
                 "verified": passed,
+                "rejections": dict(item_rejections),
             }
             with resolved_state.open("a", encoding="utf-8") as sh:
                 sh.write(json.dumps(state_rec, ensure_ascii=False) + "\n")
@@ -376,4 +457,6 @@ def generate_paraphrase_set(
         stopped_due_to_budget=stopped_due_to_budget,
         stop_reason=stop_reason,
         remaining_answerable=max(0, answerable_total - processed_answerable),
+        paraphrase_version=PARAPHRASE_VERSION,
+        rejection_counts_by_type=dict(sorted(rejection_counts.items())),
     )

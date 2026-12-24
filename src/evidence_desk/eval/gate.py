@@ -31,7 +31,70 @@ def choose_gate_threshold(
     min_pass = math.ceil(min_pass_rate * n)
     # At most (n - min_pass) lowest scores may fall strictly below threshold
     cut_idx = max(0, n - min_pass)
-    return round(ordered[cut_idx], 6)
+    # Floor to 6 decimal places so ordered[cut_idx] >= threshold ALWAYS holds (never rounds UP!)
+    return math.floor(ordered[cut_idx] * 1_000_000) / 1_000_000
+
+
+def compute_gate_midpoint_sweep(
+    *,
+    answerable_cosines: Sequence[float],
+    ood_cosines: Sequence[float],
+    hard_cosines: Sequence[float],
+) -> list[dict[str, Any]]:
+    """Sweep thresholds at midpoints between consecutive sorted top-1 cosines."""
+    unique_sorted = sorted({float(s) for s in [*answerable_cosines, *ood_cosines, *hard_cosines]})
+    rows: list[dict[str, Any]] = []
+    for a, b in zip(unique_sorted, unique_sorted[1:], strict=False):
+        mid = (a + b) / 2.0
+        ab = sum(1 for s in answerable_cosines if float(s) < mid)
+        ob = sum(1 for s in ood_cosines if float(s) < mid)
+        hb = sum(1 for s in hard_cosines if float(s) < mid)
+        rows.append(
+            {
+                "threshold": round(mid, 6),
+                "answerable_blocked": ab,
+                "answerable_total": len(answerable_cosines),
+                "ood_blocked": ob,
+                "ood_total": len(ood_cosines),
+                "hard_blocked": hb,
+                "hard_total": len(hard_cosines),
+                "unanswerable_blocked": ob + hb,
+                "unanswerable_total": len(ood_cosines) + len(hard_cosines),
+            }
+        )
+    return rows
+
+
+def compute_early_exit_gate(
+    *,
+    answerable_cosines: Sequence[float],
+    ood_cosines: Sequence[float],
+    hard_cosines: Sequence[float],
+    min_unans_blocked_for_test_sim: int = 5,
+) -> dict[str, Any]:
+    """Exploratory gate candidate at min(answerable_dev) -> 0 dev false refusals."""
+    threshold = (
+        math.floor(min(float(x) for x in answerable_cosines) * 1_000_000) / 1_000_000
+        if answerable_cosines
+        else 0.0
+    )
+    ans_blocked = sum(1 for s in answerable_cosines if float(s) < threshold)
+    ood_blocked = sum(1 for s in ood_cosines if float(s) < threshold)
+    hard_blocked = sum(1 for s in hard_cosines if float(s) < threshold)
+    total_blocked = ood_blocked + hard_blocked
+    return {
+        "threshold": threshold,
+        "enabled": False,
+        "answerable_blocked": ans_blocked,
+        "answerable_total": len(answerable_cosines),
+        "ood_blocked": ood_blocked,
+        "ood_total": len(ood_cosines),
+        "hard_blocked": hard_blocked,
+        "hard_total": len(hard_cosines),
+        "unanswerable_blocked": total_blocked,
+        "unanswerable_total": len(ood_cosines) + len(hard_cosines),
+        "qualifies_for_test_offline_sim": total_blocked >= min_unans_blocked_for_test_sim,
+    }
 
 
 def compute_gate_calibration_summary(

@@ -5,7 +5,7 @@ from typing import Literal
 
 from evidence_desk.retrieval.chunking import ChunkRecord
 
-PromptVariant = Literal["A", "B", "C"]
+PromptVariant = Literal["A", "B", "C", "D"]
 
 _JSON_SCHEMA_NOTE = (
     "Return ONLY a valid JSON object matching:\n"
@@ -70,10 +70,17 @@ _FEW_SHOT_C = (
 
 _SYSTEM_C = _SYSTEM_B + _FEW_SHOT_C
 
+_SYSTEM_D = (
+    _SYSTEM_A + " End every sentence of the answer with at least one [n] marker. "
+    "Do not write uncited summary, transition or concluding sentences. "
+    "If a sentence cannot be supported by a passage, leave it out."
+)
+
 PROMPT_SYSTEMS: dict[PromptVariant, str] = {
     "A": _SYSTEM_A,
     "B": _SYSTEM_B,
     "C": _SYSTEM_C,
+    "D": _SYSTEM_D,
 }
 
 

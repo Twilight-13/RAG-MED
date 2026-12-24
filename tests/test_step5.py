@@ -153,7 +153,10 @@ def test_deterministic_post_checks_citations_uncited_forced_refusal_and_disclaim
     assert "invalid_citation_quote" in res_mixed.flags
     assert "invalid_citation_marker" in res_mixed.flags
     assert "uncited_sentence" in res_mixed.flags
-    assert res_mixed.sentence_count == 3
+    assert res_mixed.raw_sentence_count == 3
+    assert res_mixed.raw_cited_sentence_count == 1
+    assert res_mixed.removed_uncited_sentences == 2
+    assert res_mixed.sentence_count == 1
     assert res_mixed.cited_sentence_count == 1
     assert DISCLAIMER in res_mixed.final_answer
 

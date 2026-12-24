@@ -10,7 +10,7 @@ from evidence_desk.retrieval.bm25_index import BM25Backend
 from evidence_desk.retrieval.embeddings import DEFAULT_EMBED_MODEL
 from evidence_desk.retrieval.index_io import SearchMode
 
-PromptVariant = Literal["A", "B", "C"]
+PromptVariant = Literal["A", "B", "C", "D"]
 
 
 class PipelineRetrievalConfig(BaseModel):

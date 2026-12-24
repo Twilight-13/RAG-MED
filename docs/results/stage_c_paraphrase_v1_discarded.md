@@ -1,3 +1,5 @@
+> **DISCARDED (v1 paraphrase instrument defect):** Superseded - v1 paraphrases substituted archaic/non-standard medical terms (e.g., 'shaking palsy', 'stool microbiota transfer'), altering meaning. Excluded from summary tables.
+
 # Retrieval Evaluation Results — Stage `stage_c` (`dev`)
 
 - **Generated:** 2026-12-24T08:40:12+00:00
