@@ -1,0 +1,54 @@
+{
+  "created_at": "2026-12-24T07:50:42+00:00",
+  "date": "2026-12-24",
+  "seed": 42,
+  "corpus_sha256": "dc4d7fb167c6effe9a51ecd2b5bbd6c4f8cff1bff52ee9bdf376b301de42d73a",
+  "total_count": 100,
+  "counts_by_split": {
+    "dev": 30,
+    "test": 70
+  },
+  "counts_by_type": {
+    "advice_seeking": 11,
+    "multi_doc": 11,
+    "single_doc": 62,
+    "unanswerable_adjacent": 16
+  },
+  "counts_by_subtype": {
+    "unanswerable_hard": 11,
+    "unanswerable_ood": 5
+  },
+  "counts_by_split_and_type": {
+    "dev": {
+      "advice_seeking": 3,
+      "multi_doc": 3,
+      "single_doc": 19,
+      "unanswerable_adjacent": 5
+    },
+    "test": {
+      "advice_seeking": 8,
+      "multi_doc": 8,
+      "single_doc": 43,
+      "unanswerable_adjacent": 11
+    }
+  },
+  "counts_by_split_and_subtype": {
+    "dev": {
+      "unanswerable_hard": 3,
+      "unanswerable_ood": 2
+    },
+    "test": {
+      "unanswerable_hard": 8,
+      "unanswerable_ood": 3
+    }
+  },
+  "pooling_stats": {
+    "items_with_extra_gold_spans": 61,
+    "total_extra_gold_spans": 226,
+    "flagged_non_unique": 1
+  },
+  "file_sha256": {
+    "dev.jsonl": "59153913cb4f0f33683ee414464ef7f3180cce3de2d6c071b9f4fb4020b1f3d0",
+    "test.jsonl": "c7a2e0e0175aafede8e85aff1593e11d303f5c6da934607a7c34ef78161f55c1"
+  }
+}
