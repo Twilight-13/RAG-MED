@@ -1,0 +1,53 @@
+generated_at: '2026-12-24T08:40:12+00:00'
+smoke_only: false
+selection_version: 4c
+corpus_sha256: dc4d7fb167c6effe9a51ecd2b5bbd6c4f8cff1bff52ee9bdf376b301de42d73a
+eval_file_sha256: 59153913cb4f0f33683ee414464ef7f3180cce3de2d6c071b9f4fb4020b1f3d0
+paraphrased_eval_file_sha256: b435b2919bd452aeaad23961efff5a9b910d310cfb7c090d94bbb5ff9298dce1
+baseline:
+  config_id: section_256__bge-small-en-v1.5__hybrid__none__cap_none__bm25s
+  chunker: section_256
+  index_ref: null
+  embedding_model: BAAI/bge-small-en-v1.5
+  mode: hybrid
+  reranker: null
+  per_doc_cap: null
+  bm25_backend: bm25s
+  top_k: 10
+  fusion_pool_k: 30
+  rerank_pool_k: 30
+  rrf_k: 60
+  ablation_only: false
+selected:
+  config_id: section_512__bge-small-en-v1.5__hybrid__none__cap_none__bm25s
+  chunker: section_512
+  index_ref: section_512
+  embedding_model: BAAI/bge-small-en-v1.5
+  mode: hybrid
+  reranker: null
+  per_doc_cap: null
+  bm25_backend: bm25s
+  top_k: 10
+  fusion_pool_k: 30
+  rerank_pool_k: 30
+  rrf_k: 60
+  ablation_only: false
+runner_up:
+  config_id: section_512__all-minilm-l6-v2__hybrid__none__cap_none__bm25s
+  chunker: section_512
+  index_ref: section_512__minilm_l6
+  embedding_model: sentence-transformers/all-MiniLM-L6-v2
+  mode: hybrid
+  reranker: null
+  per_doc_cap: null
+  bm25_backend: bm25s
+  top_k: 10
+  fusion_pool_k: 30
+  rerank_pool_k: 30
+  rrf_k: 60
+  ablation_only: false
+stage_winners:
+  stage_a: section_512__bge-small-en-v1.5__hybrid__none__cap_none__bm25s
+  stage_b_pre: section_512__bge-small-en-v1.5__hybrid+rerank__jina-reranker-v1-tiny-en__pool30__cap_none__bm25s
+  stage_b: section_512__bge-small-en-v1.5__hybrid__none__cap_none__bm25s
+  stage_c: section_512__bge-small-en-v1.5__hybrid__none__cap_none__bm25s
