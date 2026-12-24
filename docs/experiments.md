@@ -139,3 +139,30 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 - Report how many `ood` and `hard` questions would be blocked, and write `configs/gate.yaml` bound to `dev_file_sha256` and `dev_extra_file_sha256`.
 - Enable the gate (`enabled: true`) **only if** it blocks at least one `ood` question with **zero** false refusals on answerable `dev` questions (`ood_blocked > 0 and answerable_blocked == 0`).
 - Gate impact is evaluated via **offline simulation** over recorded answer outputs (zero extra LLM calls).
+
+---
+
+## 7. Step 5c — Paraphrase v2, Variant D + Strict Rendering, and Gate Audit (Pre-Registered)
+
+> **Pre-registration notice:** Sections 7.1–7.3 below are committed **before** any paraphrase v2 generation, variant D run, or `test` answer evaluation.
+
+### 7.1 Paraphrase Robustness Set v2 (Superseding Discarded v1)
+- **Defect in v1:** v1 paraphrases replaced standard medical terms with archaic or shifted phrases (e.g., `"shaking palsy"` for Parkinson's disease, `"stool microbiota transfer"`, `"incretin-based therapies for neurodegenerative movement disorders"` for GLP-1 agonists in PD), altering meaning and collapsing retrieval MRR to `0.15–0.28`. v1 files are archived as `eval/archive/*_v1_discarded.jsonl` (uncommitted), v1 reports are renamed to `docs/results/*_paraphrase_v1_discarded.md`, and **v1 numbers are excluded from all summary tables**.
+- **Rewrite prompt (pinned `gemini/gemini-3.5-flash-lite`, `temperature=0.3`):** Keep every disease, drug, intervention, outcome, biomarker, and method name in a **standard** form (abbreviation or full name allowed, e.g., `FMT` / `fecal microbiota transplantation`, `DBS` / `deep brain stimulation`). Never substitute archaic, regional, or looser terms. Change only sentence structure and everyday words, phrased as a patient, caregiver, or student would type the question, staying self-contained.
+- **Checker (pinned `groq/qwen/qwen3.8-27b`, `temperature=0.0`):** Structured JSON `{key_terms_original, key_terms_present, key_terms_missing, nonstandard_substitutions, same_meaning, answerable_from_same_evidence}`. Reject if `key_terms_missing` or `nonstandard_substitutions` is non-empty, or if either boolean is `false`. Allow **one** regeneration passing the rejection reason; if it still fails, record `fallback_original` (never keep a bad paraphrase). Log counts by rejection type.
+- **Artifacts & approval gate:** Export 15 random original-to-paraphrase pairs (`seed=42`) to `eval/paraphrase_review_v2.md` for human review, write `eval/dev_paraphrased.jsonl` and `eval/test_paraphrased.jsonl` with `paraphrase_version: 2` and a manifest confirming unchanged ids and gold spans (left uncommitted). Re-running stages and `final_test_v2` proceeds **only after human approval (`"pairs approved"`)**.
+- **`final_test_v2` (`make run-final-test PARAPHRASED_ONLY=1`):** Allowed **once**, logged with reason `"instrument defect in v1 paraphrase set"`. Re-evaluates **only** the paraphrased test component for the locked configs, recomputes original test metrics and **asserts exact equality** against the locked originals, and writes `docs/results/final_test_v2.md`. If dev re-selection picks a **different** config than the locked selected config, run the full test for the new config too, label it explicitly as a **second look at the test set**, and retain both reports.
+
+### 7.2 Citation Coverage: Variant D & Strict Rendering
+- **Variant D:** Variant A's system prompt plus: `"End every sentence of the answer with at least one [n] marker. Do not write uncited summary, transition or concluding sentences. If a sentence cannot be supported by a passage, leave it out."`
+- **Strict rendering (deterministic code, all variants):** Sentences lacking a valid citation marker are stripped from the **displayed** answer; record `removed_uncited_sentences` per response; if zero sentences remain, convert to `answerable=false`, `refusal_reason="not_in_sources"`. Report for `A` and `D`: **raw sentence-citation coverage**, **removed-sentence rate**, and **share of answers converted to refusals by strict rendering**.
+- **Adoption rule (evaluated on `dev + dev_extra`):** Adopt **D** over **A** **only if ALL four conditions hold**:
+  1. D meets both hard constraints (`false_refusal_rate <= 15%`, `citation_validity >= 95%`).
+  2. D improves **raw sentence-citation coverage** by **at least +15 percentage points** (`+0.15`) over A.
+  3. D's **pooled unanswerable refusal recall** is **not lower** than A's (`d_recall >= a_recall`).
+  4. D's **false-refusal rate** is **no more than +5 percentage points** (`+0.05`) above A's (`d_frr <= a_frr + 0.05`).
+  - Otherwise keep **A**. Results already obtained for `A`, `B`, and `C` remain reported as-is.
+
+### 7.3 Gate Audit & Exploratory Early-Exit Gate
+- **Audit:** Print sorted top-1 dense cosines for the `22` answerable `dev` questions and `ood` / `hard` unanswerable items (`dev + dev_extra`), explain the `20/22` pass count in `configs/gate.yaml`, fix any rounding/tie bug with a test, and publish a midpoint sweep table (`answerable`, `ood`, `hard` blocked).
+- **Exploratory early-exit gate candidate:** `threshold = min(answerable_dev_top1_cosines)` (guarantees **0** answerable false refusals on `dev` by construction). Keep **disabled** (`enabled: false`). **Pre-registration:** if this threshold blocks **at least 5** unanswerable `dev + dev_extra` items, evaluate it **once** on `test` via offline simulation inside `eval-answers SPLIT=test` to measure free-tier quota savings without extra LLM calls.

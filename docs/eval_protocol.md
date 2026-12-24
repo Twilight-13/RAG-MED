@@ -50,6 +50,7 @@ All evidence spans reference `canonical_text(doc)` (`"{heading}\n{text}"` blocks
 - **Split sizes:** **`dev` = 30** examples, **`test` = all remaining rows** (at least 54 when finalized at minimums, preserving every `type` and both `unanswerable_ood` / `unanswerable_hard` tiers in both splits), generated with a fixed random seed (`seed = 42` in `eval_manifest.json`).
 - **Stratification:** Proportions across `single_doc`, `multi_doc`, `unanswerable_ood`, `unanswerable_hard`, and `advice_seeking` are preserved so **every** type/tier is guaranteed in both `dev` and `test`.
 - **Freeze rule:** `eval/test.jsonl` is frozen and committed before any prompt, chunking, embedding, or retrieval-tuning experiments run. All development iteration uses `eval/dev.jsonl` only; `eval/test.jsonl` is evaluated once per candidate system configuration.
+- **Paraphrase v2 standard-terminology rule:** Paraphrase robustness sets (`paraphrase_version: 2`) must retain standard medical/scientific terms (disease, drug, intervention, outcome, biomarker, method; abbreviation or full name allowed), changing only sentence structure and everyday words. v1 paraphrase sets that substituted archaic/shifted terms are archived and excluded from summary tables. One `PARAPHRASED_ONLY` test re-evaluation (`docs/results/final_test_v2.md`) is permitted after human approval of v2 pairs, logged with reason `"instrument defect in v1 paraphrase set"` and asserting exact equality of recomputed original test metrics against the lock file.
 
 ---
 
