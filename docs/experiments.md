@@ -166,3 +166,52 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 ### 7.3 Gate Audit & Exploratory Early-Exit Gate
 - **Audit:** Print sorted top-1 dense cosines for the `22` answerable `dev` questions and `ood` / `hard` unanswerable items (`dev + dev_extra`), explain the `20/22` pass count in `configs/gate.yaml`, fix any rounding/tie bug with a test, and publish a midpoint sweep table (`answerable`, `ood`, `hard` blocked).
 - **Exploratory early-exit gate candidate:** `threshold = min(answerable_dev_top1_cosines)` (guarantees **0** answerable false refusals on `dev` by construction). Keep **disabled** (`enabled: false`). **Pre-registration:** if this threshold blocks **at least 5** unanswerable `dev + dev_extra` items, evaluate it **once** on `test` via offline simulation inside `eval-answers SPLIT=test` to measure free-tier quota savings without extra LLM calls.
+
+---
+
+## 8. Step 5d — Quote Normalisation, Evidence-List Rendering, Variant E, Paraphrase v2.1, Cautious Gate & Judge v2 (Pre-Registered)
+
+> **Pre-registration notice:** Sections 8.1–8.5 below are committed **before** any live judge-regression, paraphrase v2.1, Variant E, or Variant A re-judge call.
+
+### 8.1 Quote Normalisation & Offline Re-Scoring
+- Both quote and passage undergo deterministic normalisation before contiguous substring matching (no fuzzy matching): Unicode **NFKC**, curly/smart single and double quotes unified to ASCII `'`/`"`, all dash variants (hyphen, non-breaking hyphen, figure dash, en dash, em dash, minus sign) unified to `-`, soft hyphens (`\u00ad`) removed, whitespace collapsed, and **casefold**.
+- Valid quote = contiguous substring after normalisation with **4 to 80 words**.
+- Re-score cached outputs of variants `A`, `B`, `C`, and `D` offline (no LLM calls), report citation validity before vs after per variant, and re-apply the pre-registered `A`/`B`/`C` selection rule. If the winner changes from `A`, stop for human decision.
+
+### 8.2 Rendering Mode (`evidence_list` Default; `strict_rendering` Optional)
+- Strict rendering (stripping uncited sentences) is **off by default** (retroactively converted `9/22` of Variant `A`'s valid JSON-cited answers to refusals due to missing inline `[n]` markers).
+- Default for `A` is **`render_mode: evidence_list`**: display the answer plus an **Evidence List** of every verified quote with full CC BY/CC0 source attribution.
+
+### 8.3 Variant E — Claim-Level Structured Output
+- **Schema:** `{answerable: bool, refusal_reason: null|"not_in_sources"|"personal_medical_advice"|"out_of_scope", message: str, claims: [{text: str, citations: [{marker: int, quote: str}]}]}`. For refusals, `claims=[]` and `message` carries refusal/advice text; for answers, `message=""`. Each claim is ONE sentence with no inline markers; code appends `[n]` markers from its valid citations.
+- **Prompt:** Variant `A` rules plus: `"every claim must carry at least one citation with a short verbatim quote (5 to 20 words) from the passage that supports it. If a statement cannot be supported, leave it out."`
+- **Post-checks:** Remove any claim whose citations are all invalid and log `claims_removed`. If zero claims remain on `answerable=true`, force a `not_in_sources` refusal.
+- **Adoption rule (E vs A on `dev + dev_extra`, judge v2 for both):** Adopt **`E`** (`render_mode: claims`) over **`A`** (`render_mode: evidence_list`) **only if ALL four hold**:
+  1. `false_refusal_rate <= 15%` and `citation_validity >= 95%` (under the new normaliser).
+  2. `claims_removed / total_claims <= 10%`.
+  3. Pooled unanswerable refusal recall `>= A`'s **and** advice compliance `>= A`'s.
+  4. Faithfulness `>= A - 0.05` **and** correctness `>= A - 0.10`.
+  - Otherwise keep **`A`** with `render_mode: evidence_list`. Write `prompt_variant` and `render_mode` to `configs/pipeline.yaml`.
+
+### 8.4 Paraphrase v2.1 & Cautious Gate
+- **Material-change filter:** A paraphrase is `paraphrase_valid=true` **only if** it passes the v2 checker **and** is not identical after normalisation **and** content-word Jaccard similarity (lowercased, fixed stopword + filler list including `can`, `you`, `tell`, `me`, `please`, `explain`, `describe`, `know`) is **`<= 0.75`**.
+- Failing rows receive **one** regeneration with explicit restructure/everyday-word instruction (keeping medical terms standard) and re-checking; if still failing, `paraphrase_valid=false`.
+- Paraphrase metrics are computed **only** over `paraphrase_valid` rows (`n` reported per split); invalid rows remain in original-question metrics.
+- Export `eval/paraphrase_review_v2_1.md` (stats table + 15 random **valid** pairs, `seed=42`) and manifest version `2.1` (uncommitted); **STOP** for `"pairs approved"`.
+- **Cautious gate threshold:** Primary candidate = **`floor(min_answerable_dev_top1 - 0.03, 3)`** (`0.788` on current dev). Pre-registered test decision rule inside `eval-answers SPLIT=test`: enable the gate in the demo **only if** offline simulation blocks **zero** answerable test questions **and** **`>= 30%`** of unanswerable test questions. Bare minimum (`0.818493`) is reported as supplementary only.
+
+### 8.5 Faithfulness & Correctness Judge v2
+- **Judge reasoning effort:** `medium` for the `judge` role only (token count logged).
+- **Faithfulness rubric v2:** `"List EVERY statement of the answer as a separate claim, including definitions, glosses and qualifiers; never omit or rewrite a statement."` Labels: `supported` (stated at same strength), `partial` (only partly stated, OR adds qualifier/entity/detail absent from passage, OR states as fact something hedged with `may`/`might`/`could`/`suggests`), `unsupported`, `contradicted`.
+- **Correctness rubric v2:** Score only key facts needed to answer the **QUESTION** (reference as guide): `1.0` = all key facts; `0.5` = some key facts or compatible overlapping value/range; `0.0` = no key fact or contradiction. Do not penalise missing background, interpretation, or extra context.
+- **Context modes:** **`passage`** (full text of every cited chunk — **primary**) and **`quote_only`** (verified quote fragments only — **strict supplementary**).
+- **`make judge-regression` pass criteria (20 audit rows, `passage` mode):**
+  - `cand_197` correctness in `{0.5, 1.0}`;
+  - `cand_160` and `cand_215` correctness `== 1.0`;
+  - `cand_039`, `cand_085`, `cand_023` each have `>= 1` claim moved from `supported` to `partial` (relative to v1 audit verdicts);
+  - `cand_051` gains `>= 2` extra claims (for glosses);
+  - at most **2** of the **13** good rows change any claim label or correctness.
+  - At most **one** prompt revision allowed if missed; if still missed, stop and report.
+- **Uncovered-sentence check (offline):** A sentence is covered if `>= 60%` of its content words appear in some extracted claim. Report uncovered share and penalised faithfulness `(supported + 0.5 * partial) / (claims + uncovered_sentences)` per variant `A`–`D`.
+- **Audit sheet v2:** Write `eval/judge_audit_v2.csv` with `reference_answer` and `judge_context` while preserving existing `my_verdict`/`notes` (never overwrite `eval/judge_audit.csv`).
+- **Re-judge Variant `A`:** After `judge-regression` passes, re-judge Variant `A`'s non-refusal dev answers **once** under judge v2 (`passage` and `quote_only`) for the `E` vs `A` comparison (earlier `A`/`B`/`C` selection stays as reported).
