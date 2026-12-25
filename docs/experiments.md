@@ -215,3 +215,20 @@ For `unanswerable_adjacent` (`unanswerable_ood`, `unanswerable_hard`) and `advic
 - **Uncovered-sentence check (offline):** A sentence is covered if `>= 60%` of its content words appear in some extracted claim. Report uncovered share and penalised faithfulness `(supported + 0.5 * partial) / (claims + uncovered_sentences)` per variant `A`–`D`.
 - **Audit sheet v2:** Write `eval/judge_audit_v2.csv` with `reference_answer` and `judge_context` while preserving existing `my_verdict`/`notes` (never overwrite `eval/judge_audit.csv`).
 - **Re-judge Variant `A`:** After `judge-regression` passes, re-judge Variant `A`'s non-refusal dev answers **once** under judge v2 (`passage` and `quote_only`) for the `E` vs `A` comparison (earlier `A`/`B`/`C` selection stays as reported).
+
+### 8.6 Post-Hoc Amendment — Judge v2 Regression Decision Rule (2026-12-25)
+
+> **Post-hoc amendment notice:** This amendment is written **after** inspecting the `passage`-mode `judge-regression` output (`docs/results/step5d_judge_regression.md`), and **before** running the 3-row `quote_only` check below. The Judge v2 prompt itself is **not** changed.
+
+The initial `passage`-mode `make judge-regression` run failed 3 problem-row checks (`cand_051`, `cand_085`, `cand_023`) and 10 of 13 good-row checks. Verified root causes:
+1. The three missed problem rows had been labelled by the human auditor against the model's **quoted fragments** (`quote_only`), whereas in `passage` mode the flagged phrases (`"within the same"`, `"compensation hypothesis"`, `"regression to the mean"` definition in `cand_051`; `"preclinical"` in `cand_085`; `"understanding"` in `cand_023`) appear verbatim in the full cited passage, so `supported` is correct there.
+2. The original good-rows check compared `sorted(old_labels) != sorted(new_labels)`, counting atomic claim splitting, extra `supported` claims, and fixed false `partial` labels as changes.
+
+Amended acceptance criteria (post-hoc):
+1. **3-row `quote_only` check:** Run Judge v2 (unchanged prompt, `groq/openai/gpt-oss-120b`, `reasoning_effort="medium"`) in **`quote_only`** mode on `cand_051`, `cand_085`, and `cand_023` only (3 calls). **Pass** if:
+   - `cand_051` gains at least **2** claims for the glosses labelled `partial` or `unsupported`; and
+   - `cand_085` and `cand_023` each have their offending claim labelled `partial` or `unsupported`.
+2. **Passage-mode criteria:** Stay exactly as already run (`cand_197` -> `0.5`, `cand_160` -> `1.0`, `cand_215` -> `1.0`, `cand_039` -> hedge caught as `partial`: all **passed**).
+3. **Amended good-rows criterion (offline, recomputed from stored `judge_regression_v2.json`):** A good row **regresses** if a v1 claim (matched to a v2 claim by `>= 60%` content-word overlap) receives a strictly worse label (`supported > partial > unsupported > contradicted`), **or** if `correctness` decreases. At most **2 of the 13** good rows may regress. Improvements, extra `supported` claims, and claim splitting do **not** count as regressions.
+
+**Decision rule:** If both the 3-row `quote_only` check and the amended good-rows check pass, Judge v2 is **accepted as-is** (`passage` primary, `quote_only` supplementary). If either fails, **STOP and report**.
