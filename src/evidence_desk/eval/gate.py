@@ -97,6 +97,37 @@ def compute_early_exit_gate(
     }
 
 
+def compute_cautious_gate_threshold(
+    answerable_cosines: Sequence[float],
+    *,
+    margin: float = 0.03,
+) -> float:
+    """Return floor(min(answerable_dev_top1) - margin, 3) per Step 5d pre-registration."""
+    if not answerable_cosines:
+        return 0.0
+    raw = min(float(x) for x in answerable_cosines) - margin
+    return math.floor(max(0.0, raw) * 1000.0) / 1000.0
+
+
+def evaluate_cautious_gate_on_test_sim(
+    *,
+    answerable_blocked: int,
+    unanswerable_blocked: int,
+    unanswerable_total: int,
+    min_unanswerable_block_rate: float = 0.30,
+) -> dict[str, Any]:
+    """Enable demo gate ONLY if 0 answerable test blocked and >=30% unanswerable blocked."""
+    rate = (unanswerable_blocked / unanswerable_total) if unanswerable_total > 0 else 0.0
+    enable = (answerable_blocked == 0) and (rate >= min_unanswerable_block_rate - 1e-12)
+    return {
+        "enable_in_demo": enable,
+        "answerable_blocked": answerable_blocked,
+        "unanswerable_blocked": unanswerable_blocked,
+        "unanswerable_total": unanswerable_total,
+        "unanswerable_block_rate": round(rate, 4),
+    }
+
+
 def compute_gate_calibration_summary(
     *,
     answerable_cosines: Sequence[float],

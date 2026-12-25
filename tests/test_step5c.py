@@ -205,7 +205,7 @@ def test_paraphrase_v2_checker_regen_and_fallback_offline(tmp_path: Path) -> Non
     )
     client.close()
 
-    assert summary.paraphrase_version == 2
+    assert summary.paraphrase_version == "2.1"
     assert summary.paraphrased_verified == 1
     assert summary.fallback_kept_original == 1
     assert summary.rejection_counts_by_type["nonstandard_substitutions"] == 1
@@ -215,7 +215,7 @@ def test_paraphrase_v2_checker_regen_and_fallback_offline(tmp_path: Path) -> Non
     manifest = write_paraphrase_manifest_v2(
         summaries=[summary], out_manifest_path=tmp_path / "pm.json"
     )
-    assert manifest["paraphrase_version"] == 2
+    assert manifest["paraphrase_version"] == "2.1"
     rev_md = write_paraphrase_review_md(
         original_files=[eval_path],
         paraphrased_files=[out_path],
@@ -323,7 +323,7 @@ def test_strict_rendering_removes_uncited_and_forces_refusal_when_empty() -> Non
             RawCitation(marker=1, quote="Midodrine raised standing systolic blood pressure")
         ],
     )
-    res_p = verify_and_finalize_answer(out_partial, chunks)
+    res_p = verify_and_finalize_answer(out_partial, chunks, strict_rendering=True)
     assert res_p.answerable is True
     assert res_p.removed_uncited_sentences == 1
     assert res_p.raw_sentence_count == 2
@@ -343,7 +343,7 @@ def test_strict_rendering_removes_uncited_and_forces_refusal_when_empty() -> Non
             RawCitation(marker=1, quote="Midodrine raised standing systolic blood pressure")
         ],
     )
-    res_all = verify_and_finalize_answer(out_all_uncited, chunks)
+    res_all = verify_and_finalize_answer(out_all_uncited, chunks, strict_rendering=True)
     assert res_all.answerable is False
     assert res_all.refusal_reason == "not_in_sources"
     assert res_all.strict_rendered_refusal is True

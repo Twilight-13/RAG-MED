@@ -10,7 +10,8 @@ from evidence_desk.retrieval.bm25_index import BM25Backend
 from evidence_desk.retrieval.embeddings import DEFAULT_EMBED_MODEL
 from evidence_desk.retrieval.index_io import SearchMode
 
-PromptVariant = Literal["A", "B", "C", "D"]
+PromptVariant = Literal["A", "B", "C", "D", "E"]
+RenderMode = Literal["evidence_list", "claims"]
 
 
 class PipelineRetrievalConfig(BaseModel):
@@ -38,6 +39,8 @@ class PipelineAnswererConfig(BaseModel):
     role: Literal["answerer"] = "answerer"
     prompt_variant: PromptVariant = "B"
     allow_failover: bool = False
+    render_mode: RenderMode = "evidence_list"
+    strict_rendering: bool = False
     min_quote_words: int = Field(default=4, ge=1)
     max_quote_words: int = Field(default=80, ge=10)
     display_quote_words: int = Field(default=25, ge=5)

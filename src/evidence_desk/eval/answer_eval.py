@@ -335,6 +335,9 @@ def _summarize_variant_records(
         simulate_gate_on_records(records, gate_threshold) if gate_threshold is not None else None
     )
 
+    emitted_claims = sum(int(r.get("total_claims_emitted", 0)) for r in ans_rows)
+    removed_claims = sum(int(r.get("claims_removed", 0)) for r in ans_rows)
+    claims_rem_rate = (removed_claims / emitted_claims) if emitted_claims > 0 else 0.0
     return {
         "variant": variant,
         "prompt_chars": prompt_char_length(variant),
@@ -358,6 +361,9 @@ def _summarize_variant_records(
         "removed_sentence_rate": round(removed_sent_rate, 4),
         "strict_rendered_refusal_count": strict_ref_count,
         "strict_rendered_refusal_rate": round(strict_ref_rate, 4),
+        "total_claims_emitted": emitted_claims,
+        "claims_removed": removed_claims,
+        "claims_removed_rate": round(claims_rem_rate, 4),
         "false_refusal_rate": refusal["false_refusal_rate"],
         "unanswerable_refusal_recall": refusal["unanswerable_pooled"]["refusal_recall"],
         "refusal": refusal,
@@ -544,6 +550,8 @@ def run_answer_evaluation(
     lock_file_path: Path = Path("eval/answers_test.lock.json"),
     force: bool = False,
     bypass_cache: bool = False,
+    judge_version: str | None = None,
+    min_gemini_requests_remaining: int = 0,
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
     loaded_index: LoadedSearchIndex | None = None,
@@ -635,10 +643,32 @@ def run_answer_evaluation(
 
         variant_records: list[dict[str, Any]] = []
         try:
+            eff_judge_ver = judge_version or ("v2" if variant == "E" else "v1")
+            chunk_texts_map: dict[str, str] = {}
+            j_target_v2 = None
+            if eff_judge_ver == "v2":
+                from evidence_desk.eval.judge_v2 import (
+                    judge_row_v2,
+                    load_chunk_texts_map,
+                    resolve_judge_v2_target,
+                )
+
+                j_target_v2 = resolve_judge_v2_target(llm_client)
+                chunks_p = index_base_dir / pipe_cfg.retrieval.resolved_index_ref() / "chunks.jsonl"
+                if chunks_p.exists():
+                    chunk_texts_map = load_chunk_texts_map(chunks_p)
             for ex in examples:
                 if ex.id in cached_rows:
                     variant_records.append(cached_rows[ex.id])
                     continue
+                if min_gemini_requests_remaining > 0 and answerer_target.provider == "gemini":
+                    gem_u = llm_client.daily_usage("gemini", answerer_target.model)
+                    if int(gem_u["requests_remaining"]) < min_gemini_requests_remaining:
+                        raise QuotaExhaustedError(
+                            f"Stopping eval-answers before gemini/{answerer_target.model} "
+                            f"drops below {min_gemini_requests_remaining} remaining requests "
+                            f"(remaining={gem_u['requests_remaining']})"
+                        )
                 resp = answer_question(
                     ex.question,
                     pipeline_config=pipe_cfg,
@@ -677,6 +707,9 @@ def run_answer_evaluation(
                     "raw_sentence_citation_coverage": resp.raw_sentence_citation_coverage,
                     "removed_uncited_sentences": resp.removed_uncited_sentences,
                     "strict_rendered_refusal": resp.strict_rendered_refusal,
+                    "total_claims_emitted": resp.total_claims_emitted,
+                    "claims_removed": resp.claims_removed,
+                    "render_mode": resp.render_mode,
                     "citations": [c.model_dump() for c in resp.citations],
                     "total_ms": resp.timings_ms.get("total_ms", 0.0),
                     "llm_ms": resp.timings_ms.get("llm_ms", 0.0),
@@ -692,21 +725,54 @@ def run_answer_evaluation(
                 if not resp.invalid_for_eval:
                     if ex.type in {"single_doc", "multi_doc"}:
                         if resp.answerable:
-                            j_out, j_meta = judge_answerable_response(
-                                question=ex.question,
-                                response=resp,
-                                reference_answer=ex.reference_answer,
-                                llm_client=llm_client,
-                                judge_target=judge_target,
-                                bypass_cache=bypass_cache,
-                            )
-                            faith = aggregate_faithfulness(j_out.claims)
-                            row["faithfulness_score"] = faith["score"]
-                            row["correctness"] = j_out.correctness
-                            row["judge_claims"] = [c.model_dump() for c in j_out.claims]
-                            row["judge_provider"] = j_meta["judge_provider"]
-                            row["judge_model"] = j_meta["judge_model"]
-                            row["total_tokens"] += int(j_meta["judge_tokens"])
+                            if eff_judge_ver == "v2":
+                                j_out_p, j_meta_p = judge_row_v2(
+                                    row=row,
+                                    reference_answer=ex.reference_answer,
+                                    context_mode="passage",
+                                    chunk_texts=chunk_texts_map,
+                                    llm_client=llm_client,
+                                    judge_target=j_target_v2,
+                                    bypass_cache=bypass_cache,
+                                )
+                                faith_p = aggregate_faithfulness(j_out_p.claims)
+                                row["faithfulness_score"] = faith_p["score"]
+                                row["faithfulness_passage"] = faith_p["score"]
+                                row["correctness"] = j_out_p.correctness
+                                row["judge_claims"] = [c.model_dump() for c in j_out_p.claims]
+                                row["judge_provider"] = j_meta_p["judge_provider"]
+                                row["judge_model"] = j_meta_p["judge_model"]
+                                row["judge_version"] = "v2"
+                                row["total_tokens"] += int(j_meta_p["judge_tokens"])
+                                j_out_q, j_meta_q = judge_row_v2(
+                                    row=row,
+                                    reference_answer=ex.reference_answer,
+                                    context_mode="quote_only",
+                                    chunk_texts=chunk_texts_map,
+                                    llm_client=llm_client,
+                                    judge_target=j_target_v2,
+                                    bypass_cache=bypass_cache,
+                                )
+                                faith_q = aggregate_faithfulness(j_out_q.claims)
+                                row["faithfulness_quote_only"] = faith_q["score"]
+                                row["correctness_quote_only"] = j_out_q.correctness
+                                row["total_tokens"] += int(j_meta_q["judge_tokens"])
+                            else:
+                                j_out, j_meta = judge_answerable_response(
+                                    question=ex.question,
+                                    response=resp,
+                                    reference_answer=ex.reference_answer,
+                                    llm_client=llm_client,
+                                    judge_target=judge_target,
+                                    bypass_cache=bypass_cache,
+                                )
+                                faith = aggregate_faithfulness(j_out.claims)
+                                row["faithfulness_score"] = faith["score"]
+                                row["correctness"] = j_out.correctness
+                                row["judge_claims"] = [c.model_dump() for c in j_out.claims]
+                                row["judge_provider"] = j_meta["judge_provider"]
+                                row["judge_model"] = j_meta["judge_model"]
+                                row["total_tokens"] += int(j_meta["judge_tokens"])
                         else:
                             # Do NOT call faithfulness judge on refusals; correctness = 0.0
                             row["faithfulness_score"] = None

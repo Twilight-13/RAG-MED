@@ -5,7 +5,7 @@ from typing import Literal
 
 from evidence_desk.retrieval.chunking import ChunkRecord
 
-PromptVariant = Literal["A", "B", "C", "D"]
+PromptVariant = Literal["A", "B", "C", "D", "E"]
 
 _JSON_SCHEMA_NOTE = (
     "Return ONLY a valid JSON object matching:\n"
@@ -76,11 +76,31 @@ _SYSTEM_D = (
     "If a sentence cannot be supported by a passage, leave it out."
 )
 
+_SYSTEM_E = (
+    "You are an evidence-grounded biomedical research assistant. "
+    "Answer the question ONLY using the numbered passages [1]..[k]. "
+    "Break your answer into individual single-sentence claims with NO [n] markers inside "
+    "'text'. Every claim must carry at least one citation with a short verbatim quote "
+    "(5 to 20 words) from the passage that supports it. If a statement cannot be supported, "
+    "leave it out. For answers, leave 'message' empty. "
+    'If unsupported, set answerable=false, refusal_reason="not_in_sources", claims=[], '
+    "and put the refusal sentence in 'message'. "
+    "For personal medical directives, set answerable=false, "
+    'refusal_reason="personal_medical_advice", claims=[], and put the clinician-referral '
+    "text in 'message'. Do NOT include any medical disclaimer (appended automatically). "
+    "Return ONLY a valid JSON object matching:\n"
+    '{"answerable": bool, '
+    '"refusal_reason": null | "not_in_sources" | "personal_medical_advice" | "out_of_scope", '
+    '"message": str, '
+    '"claims": [{"text": str, "citations": [{"marker": int, "quote": str}]}]}'
+)
+
 PROMPT_SYSTEMS: dict[PromptVariant, str] = {
     "A": _SYSTEM_A,
     "B": _SYSTEM_B,
     "C": _SYSTEM_C,
     "D": _SYSTEM_D,
+    "E": _SYSTEM_E,
 }
 
 

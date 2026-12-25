@@ -8,12 +8,13 @@ from pathlib import Path
 from evidence_desk.llm.client import LLMClient
 from evidence_desk.llm.config import ModelTarget
 from evidence_desk.rag.config import PipelineConfig, PromptVariant
-from evidence_desk.rag.models import LLMAnswerOutput, RAGResponse
+from evidence_desk.rag.models import LLMAnswerOutput, LLMClaimAnswerOutput, RAGResponse
 from evidence_desk.rag.prompts import build_answer_messages
 from evidence_desk.rag.verify import (
     DEFAULT_REFUSAL_TEXT,
     append_disclaimer,
     verify_and_finalize_answer,
+    verify_and_finalize_claim_answer,
 )
 from evidence_desk.retrieval.embeddings import Embedder
 from evidence_desk.retrieval.index_io import LoadedSearchIndex, load_search_index
@@ -141,32 +142,47 @@ def answer_question(
 
     messages = build_answer_messages(question, chunks, variant=variant)
     llm_start = time.perf_counter()
+    schema_cls = LLMClaimAnswerOutput if variant == "E" else LLMAnswerOutput
     if pinned_target is not None:
         llm_out, llm_resp = llm_client.complete_json_target(
             "answerer",
             pinned_target,
             messages,
-            LLMAnswerOutput,
+            schema_cls,
             bypass_cache=bypass_cache,
         )
     else:
         llm_out, llm_resp = llm_client.complete_json(
             "answerer",
             messages,
-            LLMAnswerOutput,
+            schema_cls,
             allow_failover=eff_failover,
             bypass_cache=bypass_cache,
         )
     llm_ms = (time.perf_counter() - llm_start) * 1000.0
 
     verify_start = time.perf_counter()
-    verified = verify_and_finalize_answer(
-        llm_out,
-        chunks,
-        min_quote_words=pipeline_config.answerer.min_quote_words,
-        max_quote_words=pipeline_config.answerer.max_quote_words,
-        display_quote_words=pipeline_config.answerer.display_quote_words,
-    )
+    if variant == "E":
+        assert isinstance(llm_out, LLMClaimAnswerOutput)
+        verified = verify_and_finalize_claim_answer(
+            llm_out,
+            chunks,
+            min_quote_words=pipeline_config.answerer.min_quote_words,
+            max_quote_words=pipeline_config.answerer.max_quote_words,
+            display_quote_words=pipeline_config.answerer.display_quote_words,
+        )
+        eff_render_mode = "claims"
+    else:
+        assert isinstance(llm_out, LLMAnswerOutput)
+        verified = verify_and_finalize_answer(
+            llm_out,
+            chunks,
+            min_quote_words=pipeline_config.answerer.min_quote_words,
+            max_quote_words=pipeline_config.answerer.max_quote_words,
+            display_quote_words=pipeline_config.answerer.display_quote_words,
+            strict_rendering=pipeline_config.answerer.strict_rendering,
+        )
+        eff_render_mode = pipeline_config.answerer.render_mode
     verify_ms = (time.perf_counter() - verify_start) * 1000.0
     total_ms = (time.perf_counter() - total_start) * 1000.0
 
@@ -212,6 +228,11 @@ def answer_question(
         raw_sentence_citation_coverage=verified.raw_sentence_citation_coverage,
         removed_uncited_sentences=verified.removed_uncited_sentences,
         strict_rendered_refusal=verified.strict_rendered_refusal,
+        claims=verified.claims,
+        total_claims_emitted=verified.total_claims_emitted,
+        claims_removed=verified.claims_removed,
+        render_mode=eff_render_mode,
+        evidence_list=verified.evidence_list,
         invalid_for_eval=invalid_for_eval,
     )
     if log_query:

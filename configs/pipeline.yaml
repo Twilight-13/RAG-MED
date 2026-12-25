@@ -14,6 +14,8 @@ answerer:
   role: answerer
   prompt_variant: A
   allow_failover: false
+  render_mode: evidence_list
+  strict_rendering: false
   min_quote_words: 4
   max_quote_words: 80
   display_quote_words: 25

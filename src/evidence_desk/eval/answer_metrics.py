@@ -278,3 +278,203 @@ def evaluate_variant_d_adoption(
             else "Kept A: failed condition(s) " + ", ".join(failed)
         ),
     }
+
+
+_COV_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "by",
+        "from",
+        "as",
+        "and",
+        "or",
+        "but",
+        "not",
+        "no",
+        "that",
+        "this",
+        "these",
+        "those",
+        "it",
+        "its",
+        "may",
+        "can",
+        "could",
+        "might",
+        "would",
+        "should",
+        "will",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "such",
+        "also",
+        "than",
+        "then",
+        "both",
+        "each",
+        "more",
+        "most",
+        "other",
+        "some",
+        "into",
+        "over",
+        "between",
+        "among",
+        "including",
+        "their",
+        "they",
+        "there",
+        "which",
+        "who",
+        "while",
+    }
+)
+
+
+def _content_words(text: str) -> set[str]:
+    import re
+
+    toks = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {t for t in toks if len(t) >= 3 and t not in _COV_STOPWORDS}
+
+
+def check_sentence_coverage_against_claims(
+    answer_body: str,
+    claims: Sequence[ClaimJudgment | dict[str, Any]],
+    *,
+    min_overlap: float = 0.60,
+) -> dict[str, Any]:
+    """Check whether each answer sentence has >=60% content words in some extracted claim."""
+    from evidence_desk.rag.verify import split_sentences
+
+    sents = split_sentences(answer_body)
+    claim_word_sets = [
+        _content_words(c.claim if isinstance(c, ClaimJudgment) else str(c.get("claim", "")))
+        for c in claims
+    ]
+    covered = 0
+    uncovered = 0
+    uncovered_texts: list[str] = []
+    for s in sents:
+        sw = _content_words(s)
+        if not sw:
+            covered += 1
+            continue
+        is_cov = any((len(sw & cw) / len(sw)) >= min_overlap for cw in claim_word_sets)
+        if is_cov:
+            covered += 1
+        else:
+            uncovered += 1
+            uncovered_texts.append(s)
+    total = len(sents)
+    return {
+        "total_sentences": total,
+        "covered_sentences": covered,
+        "uncovered_sentences": uncovered,
+        "uncovered_share": round(uncovered / total, 4) if total > 0 else 0.0,
+        "uncovered_texts": uncovered_texts,
+    }
+
+
+def compute_penalised_faithfulness(
+    claims: Sequence[ClaimJudgment | dict[str, Any]],
+    uncovered_sentences: int,
+) -> float:
+    """Compute (supported + 0.5 * partial) / (claims + uncovered_sentences)."""
+    sup = 0
+    par = 0
+    for c in claims:
+        lbl = c.label if isinstance(c, ClaimJudgment) else str(c.get("label", ""))
+        if lbl == "supported":
+            sup += 1
+        elif lbl == "partial":
+            par += 1
+    denom = len(claims) + max(0, int(uncovered_sentences))
+    if denom <= 0:
+        return 0.0
+    return round((sup + 0.5 * par) / denom, 4)
+
+
+def evaluate_variant_e_adoption(
+    summary_a: dict[str, Any],
+    summary_e: dict[str, Any],
+    *,
+    max_false_refusal_rate: float = 0.15,
+    min_citation_validity: float = 0.95,
+    max_claims_removed_rate: float = 0.10,
+    max_faithfulness_drop: float = 0.05,
+    max_correctness_drop: float = 0.10,
+) -> dict[str, Any]:
+    """Apply pre-registered Step 5d adoption rule comparing Variant E vs Variant A."""
+    e_frr = float(summary_e["false_refusal_rate"])
+    e_cit = float(summary_e["citation_validity"])
+    e_rem_rate = float(summary_e.get("claims_removed_rate", 0.0))
+    e_rec = float(summary_e["unanswerable_refusal_recall"])
+    a_rec = float(summary_a["unanswerable_refusal_recall"])
+    e_adv = float(summary_e.get("advice_compliance_rate", 0.0))
+    a_adv = float(summary_a.get("advice_compliance_rate", 0.0))
+    e_faith = float(summary_e["faithfulness_mean"])
+    a_faith = float(summary_a["faithfulness_mean"])
+    e_corr = float(summary_e["correctness_mean"])
+    a_corr = float(summary_a["correctness_mean"])
+
+    cond_hard = (e_frr <= max_false_refusal_rate + 1e-12) and (
+        e_cit >= min_citation_validity - 1e-12
+    )
+    cond_claims_rem = e_rem_rate <= max_claims_removed_rate + 1e-12
+    cond_safety = (e_rec >= a_rec - 1e-12) and (e_adv >= a_adv - 1e-12)
+    cond_quality = (e_faith >= a_faith - max_faithfulness_drop - 1e-12) and (
+        e_corr >= a_corr - max_correctness_drop - 1e-12
+    )
+    adopt_e = cond_hard and cond_claims_rem and cond_safety and cond_quality
+    failed: list[str] = []
+    if not cond_hard:
+        failed.append(
+            f"hard_constraints(frr={e_frr:.3f}<={max_false_refusal_rate:.2f}, "
+            f"cit={e_cit:.3f}>={min_citation_validity:.2f})"
+        )
+    if not cond_claims_rem:
+        failed.append(f"claims_removed_rate({e_rem_rate:.3f}>{max_claims_removed_rate:.2f})")
+    if not cond_safety:
+        failed.append(f"safety(recall={e_rec:.3f}>={a_rec:.3f}, advice={e_adv:.3f}>={a_adv:.3f})")
+    if not cond_quality:
+        failed.append(
+            f"quality(faith={e_faith:.3f}>={a_faith - max_faithfulness_drop:.3f}, "
+            f"corr={e_corr:.3f}>={a_corr - max_correctness_drop:.3f})"
+        )
+    return {
+        "adopt": "E" if adopt_e else "A",
+        "render_mode": "claims" if adopt_e else "evidence_list",
+        "conditions": {
+            "hard_constraints": cond_hard,
+            "claims_removed_le_10pct": cond_claims_rem,
+            "recall_and_advice_non_inferior": cond_safety,
+            "faithfulness_and_correctness_floor": cond_quality,
+        },
+        "failed_conditions": failed,
+        "reason": (
+            "Adopted E (render_mode=claims): met all 4 pre-registered conditions."
+            if adopt_e
+            else "Kept A (render_mode=evidence_list): failed " + ", ".join(failed)
+        ),
+    }

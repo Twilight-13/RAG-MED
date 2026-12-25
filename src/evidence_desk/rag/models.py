@@ -22,12 +22,36 @@ class RawCitation(BaseModel):
 
 
 class LLMAnswerOutput(BaseModel):
-    """Strict structured JSON schema required from the answerer LLM."""
+    """Strict structured JSON schema required from the answerer LLM (Variants A-D)."""
 
     answerable: bool
     refusal_reason: RefusalReason | None = None
     answer: str
     citations: list[RawCitation] = Field(default_factory=list)
+
+
+class RawClaimItem(BaseModel):
+    """Single claim sentence with its supporting citations (Variant E)."""
+
+    text: str
+    citations: list[RawCitation] = Field(default_factory=list)
+
+
+class LLMClaimAnswerOutput(BaseModel):
+    """Strict claim-level structured output schema (Variant E)."""
+
+    answerable: bool
+    refusal_reason: RefusalReason | None = None
+    message: str = ""
+    claims: list[RawClaimItem] = Field(default_factory=list)
+
+
+class VerifiedClaim(BaseModel):
+    """Verified single claim sentence rendered with code-appended [n] markers."""
+
+    text: str
+    rendered: str
+    markers: list[int] = Field(default_factory=list)
 
 
 class ValidCitation(BaseModel):
@@ -80,5 +104,10 @@ class RAGResponse(BaseModel):
     raw_sentence_citation_coverage: float = 0.0
     removed_uncited_sentences: int = 0
     strict_rendered_refusal: bool = False
+    claims: list[VerifiedClaim] = Field(default_factory=list)
+    total_claims_emitted: int = 0
+    claims_removed: int = 0
+    render_mode: str = "evidence_list"
+    evidence_list: list[str] = Field(default_factory=list)
     gate_blocked: bool = False
     invalid_for_eval: bool = False

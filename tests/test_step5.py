@@ -146,7 +146,7 @@ def test_deterministic_post_checks_citations_uncited_forced_refusal_and_disclaim
             RawCitation(marker=5, quote="out of range"),
         ],
     )
-    res_mixed = verify_and_finalize_answer(out_mixed, chunks)
+    res_mixed = verify_and_finalize_answer(out_mixed, chunks, strict_rendering=True)
     assert res_mixed.answerable is True
     assert res_mixed.valid_citation_count == 1
     assert res_mixed.raw_citation_count == 3

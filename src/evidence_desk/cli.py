@@ -334,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     para_cmd.add_argument("--eval-file", type=Path, default=None)
     para_cmd.add_argument("--out", type=Path, default=None)
     para_cmd.add_argument("--bypass-cache", action="store_true")
+    para_cmd.add_argument("--min-gemini-remaining", type=int, default=0)
 
     ad_cmd = subparsers.add_parser(
         "adopt-selected",
@@ -365,7 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate RAG answer quality and refusal across prompt variants.",
     )
     ea_cmd.add_argument("--split", choices=["dev", "test"], default="dev")
-    ea_cmd.add_argument("--variant", choices=["A", "B", "C", "D", "all"], default=None)
+    ea_cmd.add_argument("--variant", choices=["A", "B", "C", "D", "E", "all"], default=None)
     ea_cmd.add_argument("--eval-file", type=Path, default=None)
     ea_cmd.add_argument("--corpus-config", type=Path, default=Path("configs/medical.yaml"))
     ea_cmd.add_argument("--llm-config", type=Path, default=Path("configs/llm.yaml"))
@@ -378,6 +379,8 @@ def build_parser() -> argparse.ArgumentParser:
     ea_cmd.add_argument("--lock-file", type=Path, default=Path("eval/answers_test.lock.json"))
     ea_cmd.add_argument("--force", action="store_true")
     ea_cmd.add_argument("--bypass-cache", action="store_true")
+    ea_cmd.add_argument("--judge-version", choices=["v1", "v2"], default=None)
+    ea_cmd.add_argument("--min-gemini-remaining", type=int, default=0)
 
     ja_cmd = subparsers.add_parser(
         "judge-audit",
@@ -395,6 +398,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compute human-vs-judge agreement from filled eval/judge_audit.csv.",
     )
     jagr_cmd.add_argument("--audit-csv", type=Path, default=Path("eval/judge_audit.csv"))
+
+    subparsers.add_parser(
+        "judge-regression",
+        help="Run Step 5d Judge v2 regression check on the 20 audited dev rows (passage mode).",
+    )
 
     ml_ui = subparsers.add_parser(
         "mlflow-ui",
@@ -924,6 +932,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         documents_path=corpus_cfg.documents_path,
                         llm_client=llm_client,
                         bypass_cache=args.bypass_cache,
+                        min_gemini_requests_remaining=args.min_gemini_remaining,
                     )
                 except (FileNotFoundError, RuntimeError, ValueError) as exc:
                     print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
@@ -951,8 +960,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             rev_md = write_paraphrase_review_md(
                 original_files=[s.input_path for s in summaries_v2],
                 paraphrased_files=[s.output_path for s in summaries_v2],
+                summaries=summaries_v2,
             )
-            print(f"[run_id={run_id}] Wrote v2 review sheet: {rev_md}")
+            print(f"[run_id={run_id}] Wrote v2.1 review sheet: {rev_md}")
         return 0
 
     if args.command == "adopt-selected":
@@ -1028,6 +1038,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lock_file_path=args.lock_file,
                     force=args.force,
                     bypass_cache=args.bypass_cache,
+                    judge_version=args.judge_version,
+                    min_gemini_requests_remaining=args.min_gemini_remaining,
                 )
             except (FileNotFoundError, RuntimeError, ValueError) as exc:
                 print(f"[run_id={run_id}] ERROR: {exc}", file=sys.stderr)
@@ -1066,6 +1078,84 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(f"[run_id={run_id}] Judge agreement ({agr['audit_csv_path']}): {agr['formatted']}")
         return 0
+
+    if args.command == "judge-regression":
+        import csv as _csv
+        import json as _json
+
+        from evidence_desk.eval.judge_v2 import (
+            PROBLEM_AUDIT_IDS,
+            evaluate_judge_regression_criteria,
+            judge_row_v2,
+            load_chunk_texts_map,
+        )
+
+        log_settings = LogSettings()
+        run_id = configure_logging(level=log_settings.log_level, log_format=log_settings.log_format)
+        llm_cfg = load_llm_config(Path("configs/llm.yaml"))
+        with Path("eval/judge_audit.csv").open("r", encoding="utf-8-sig", newline="") as _fh:
+            audit_ids = [str(r["id"]) for r in _csv.DictReader(_fh)]
+        a_rows = {
+            str(r["id"]): r
+            for r in (
+                _json.loads(line)
+                for line in Path("data/cache/eval/answers_dev_A.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            )
+        }
+        refs = {
+            str(r["id"]): str(r.get("reference_answer", ""))
+            for r in (
+                _json.loads(line)
+                for line in Path("eval/dev.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+        }
+        chunk_texts = load_chunk_texts_map(Path("data/indexes/section_512/chunks.jsonl"))
+        reg_rows = []
+        total_tok = 0
+        with LLMClient(llm_cfg) as llm_client:
+            for qid in audit_ids:
+                row = a_rows[qid]
+                j_out, meta = judge_row_v2(
+                    row=row,
+                    reference_answer=refs.get(qid, ""),
+                    context_mode="passage",
+                    chunk_texts=chunk_texts,
+                    llm_client=llm_client,
+                )
+                total_tok += int(meta["judge_tokens"])
+                old_labels = [str(c.get("label", "")) for c in row.get("judge_claims", [])]
+                new_labels = [c.label for c in j_out.claims]
+                reg_rows.append(
+                    {
+                        "id": qid,
+                        "group": "problem" if qid in PROBLEM_AUDIT_IDS else "good",
+                        "old_labels": old_labels,
+                        "new_labels": new_labels,
+                        "old_correctness": float(row.get("correctness", 0.0)),
+                        "new_correctness": float(j_out.correctness),
+                        "tokens": int(meta["judge_tokens"]),
+                        "new_claims": [c.model_dump() for c in j_out.claims],
+                    }
+                )
+        eval_res = evaluate_judge_regression_criteria(reg_rows)
+        out_path = Path("data/cache/eval/judge_regression_v2.json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            _json.dumps(
+                {"rows": reg_rows, "evaluation": eval_res, "total_tokens": total_tok}, indent=2
+            ),
+            encoding="utf-8",
+        )
+        print(
+            f"[run_id={run_id}] judge-regression passed={eval_res['passed']} "
+            f"total_tokens={total_tok} good_changed={eval_res['good_rows_changed']} "
+            f"checks={eval_res['checks']}"
+        )
+        return 0 if eval_res["passed"] else 1
 
     if args.command == "mlflow-ui":
         os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")

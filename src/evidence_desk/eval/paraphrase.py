@@ -22,7 +22,114 @@ from evidence_desk.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-PARAPHRASE_VERSION = 2
+PARAPHRASE_VERSION = "2.1"
+
+_PARA_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "by",
+        "from",
+        "as",
+        "and",
+        "or",
+        "but",
+        "not",
+        "no",
+        "that",
+        "this",
+        "these",
+        "those",
+        "it",
+        "its",
+        "do",
+        "does",
+        "did",
+        "what",
+        "which",
+        "how",
+        "when",
+        "where",
+        "why",
+        "who",
+        "whom",
+        "whose",
+        "would",
+        "could",
+        "should",
+        "may",
+        "might",
+        "will",
+        "have",
+        "has",
+        "had",
+        # Polite filler words required by Section 4(a)
+        "can",
+        "you",
+        "tell",
+        "me",
+        "please",
+        "explain",
+        "describe",
+        "know",
+        "like",
+        "want",
+        "about",
+        "there",
+        "any",
+        "some",
+        "more",
+        "most",
+        "very",
+    }
+)
+
+
+def content_word_jaccard(original: str, paraphrased: str) -> float:
+    """Compute Jaccard similarity of content-word sets (stopwords + polite fillers removed)."""
+    import re
+
+    def _cset(text: str) -> set[str]:
+        toks = re.findall(r"[a-z0-9]+", (text or "").lower())
+        return {t for t in toks if len(t) >= 2 and t not in _PARA_STOPWORDS}
+
+    a = _cset(original)
+    b = _cset(paraphrased)
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)
+
+
+def is_materially_changed(
+    original: str,
+    paraphrased: str,
+    *,
+    max_jaccard: float = 0.75,
+) -> tuple[bool, float, str]:
+    """Return ``(ok, jaccard, reason)`` enforcing non-identical + Jaccard <= 0.75."""
+    from evidence_desk.rag.verify import normalize_for_quote_match
+
+    if normalize_for_quote_match(original) == normalize_for_quote_match(paraphrased):
+        return False, 1.0, "identical_after_normalisation"
+    jac = content_word_jaccard(original, paraphrased)
+    if jac > max_jaccard:
+        return False, jac, f"jaccard_too_high({jac:.3f}>{max_jaccard:.2f})"
+    return True, jac, ""
 
 
 class _ParaphraseV2Out(BaseModel):
@@ -54,8 +161,12 @@ class ParaphraseSummary:
     stopped_due_to_budget: bool
     stop_reason: str = ""
     remaining_answerable: int = 0
-    paraphrase_version: int = PARAPHRASE_VERSION
+    paraphrase_version: str = PARAPHRASE_VERSION
     rejection_counts_by_type: dict[str, int] = field(default_factory=dict)
+    valid_count: int = 0
+    invalid_count: int = 0
+    identical_count: int = 0
+    jaccard_scores: list[float] = field(default_factory=list)
 
 
 def evaluate_paraphrase_check_v2(check: ParaphraseCheckV2Out) -> tuple[bool, list[str]]:
@@ -103,10 +214,19 @@ def _resolve_pinned_qwen_target(llm_client: LLMClient) -> ModelTarget:
 def _paraphrase_v2_messages(
     question: str,
     prior_feedback: str = "",
+    *,
+    strong_restructure: bool = False,
 ) -> list[dict[str, str]]:
     feedback_line = (
         f"\nPrevious attempt was rejected because: {prior_feedback}. Fix those issues.\n"
         if prior_feedback
+        else ""
+    )
+    strong_line = (
+        "CRITICAL: Restructure the sentence and replace everyday (non-medical) words with "
+        "natural alternatives; do not just add a polite opening phrase; keep all medical "
+        "terms in standard form.\n"
+        if strong_restructure
         else ""
     )
     return [
@@ -121,7 +241,7 @@ def _paraphrase_v2_messages(
             "role": "user",
             "content": (
                 f"Original question: {question}\n"
-                f"{feedback_line}\n"
+                f"{feedback_line}{strong_line}\n"
                 "Rules:\n"
                 "1. KEEP every disease, drug, intervention, outcome, biomarker, and method name "
                 "in a standard form (abbreviation or full name allowed, e.g., FMT or fecal "
@@ -198,12 +318,13 @@ def write_paraphrase_review_md(
     *,
     original_files: list[Path],
     paraphrased_files: list[Path],
-    out_md_path: Path = Path("eval/paraphrase_review_v2.md"),
+    out_md_path: Path = Path("eval/paraphrase_review_v2_1.md"),
+    summaries: list[ParaphraseSummary] | None = None,
     sample_size: int = 15,
     seed: int = 42,
 ) -> Path:
-    """Write 15 random original-to-paraphrase v2 pairs (fixed seed) for manual approval."""
-    pairs: list[tuple[str, str, str, str, str]] = []
+    """Write stats table + 15 random VALID original-to-paraphrase v2.1 pairs (fixed seed)."""
+    pairs: list[tuple[str, str, str, str, str, float]] = []
     for orig_p, para_p in zip(original_files, paraphrased_files, strict=True):
         if not orig_p.exists() or not para_p.exists():
             continue
@@ -212,21 +333,45 @@ def write_paraphrase_review_md(
         for pex in para_rows:
             if pex.type not in {"single_doc", "multi_doc"}:
                 continue
+            if "paraphrase_invalid" in pex.flags or "paraphrase_v2_fallback" in pex.flags:
+                continue
             oex = orig_rows.get(pex.id)
             if oex is None:
                 continue
-            pairs.append((orig_p.stem, pex.id, pex.type, oex.question, pex.question))
+            jac = content_word_jaccard(oex.question, pex.question)
+            pairs.append((orig_p.stem, pex.id, pex.type, oex.question, pex.question, jac))
 
     rng = random.Random(seed)
     chosen = rng.sample(pairs, k=min(sample_size, len(pairs)))
     lines = [
-        "# Paraphrase v2 Manual Review Sheet\n",
+        "# Paraphrase v2.1 Manual Review Sheet\n",
         f"- **Version:** `{PARAPHRASE_VERSION}` | **Seed:** `{seed}` | "
-        f"**Sampled:** `{len(chosen)}` of `{len(pairs)}` answerable pairs",
-        "- Confirm standard medical terms are preserved and meaning is unchanged.\n",
+        f"**Sampled:** `{len(chosen)}` of `{len(pairs)}` `paraphrase_valid` pairs\n",
     ]
-    for idx, (split_name, qid, qtype, orig_q, para_q) in enumerate(chosen, start=1):
-        lines.append(f"## {idx}. `{qid}` (`{split_name}`, `{qtype}`)\n")
+    if summaries:
+        import statistics
+
+        lines.extend(
+            [
+                "## Split Statistics\n",
+                "| Split | Answerable | Valid (`n`) | Invalid | Identical Share | "
+                "Jaccard min / median / max | Rejections |",
+                "|---|---:|---:|---:|---:|---|---|",
+            ]
+        )
+        for s in summaries:
+            js = s.jaccard_scores
+            j_str = f"{min(js):.3f} / {statistics.median(js):.3f} / {max(js):.3f}" if js else "n/a"
+            id_pct = (100.0 * s.identical_count / s.answerable_rows) if s.answerable_rows else 0.0
+            lines.append(
+                f"| `{s.input_path.stem}` | {s.answerable_rows} | {s.valid_count} | "
+                f"{s.invalid_count} | {s.identical_count}/{s.answerable_rows} ({id_pct:.1f}%) | "
+                f"{j_str} | `{s.rejection_counts_by_type}` |"
+            )
+        lines.append("")
+    lines.append("## Sampled Valid Pairs\n")
+    for idx, (split_name, qid, qtype, orig_q, para_q, jac) in enumerate(chosen, start=1):
+        lines.append(f"## {idx}. `{qid}` (`{split_name}`, `{qtype}`, Jaccard=`{jac:.3f}`)\n")
         lines.append(f"- **ORIG:** {orig_q}")
         lines.append(f"- **PARA:** {para_q}\n")
     out_md_path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +436,7 @@ def generate_paraphrase_set(
     llm_client: LLMClient,
     state_path: Path | None = None,
     bypass_cache: bool = False,
+    min_gemini_requests_remaining: int = 0,
 ) -> ParaphraseSummary:
     """Rewrite answerable questions (v2: standard terms preserved) and verify via Groq Qwen."""
     if not eval_file_path.exists():
@@ -325,6 +471,8 @@ def generate_paraphrase_set(
     answerable_total = sum(1 for ex in examples if ex.type in {"single_doc", "multi_doc"})
     verified_count = 0
     fallback_count = 0
+    identical_count = 0
+    jaccard_scores: list[float] = []
     rejection_counts: Counter[str] = Counter()
     stopped_due_to_budget = False
     stop_reason = ""
@@ -352,6 +500,10 @@ def generate_paraphrase_set(
                     verified_count += 1
                 else:
                     fallback_count += 1
+                if saved.get("identical", False):
+                    identical_count += 1
+                if "jaccard" in saved:
+                    jaccard_scores.append(float(saved["jaccard"]))
                 out_rows.append(
                     ex.model_copy(update={"question": new_q, "judge_note": note, "flags": flags})
                 )
@@ -362,14 +514,25 @@ def generate_paraphrase_set(
             rewritten_q = ""
             passed = False
             feedback = ""
+            strong_regen = False
             item_rejections: Counter[str] = Counter()
             checker_model = qwen_target.model
+            last_jac = 1.0
+            is_ident = True
 
             for _attempt in range(2):
+                if min_gemini_requests_remaining > 0:
+                    gem_usage = llm_client.daily_usage("gemini", gemini_target.model)
+                    if int(gem_usage["requests_remaining"]) < min_gemini_requests_remaining:
+                        raise QuotaExhaustedError(
+                            f"Stopping paraphrase before gemini/{gemini_target.model} "
+                            f"drops below {min_gemini_requests_remaining} remaining requests "
+                            f"(remaining={gem_usage['requests_remaining']})"
+                        )
                 p_out, _p_resp = llm_client.complete_json_target(
                     "answerer",
                     gemini_target,
-                    _paraphrase_v2_messages(ex.question, feedback),
+                    _paraphrase_v2_messages(ex.question, feedback, strong_restructure=strong_regen),
                     _ParaphraseV2Out,
                     temperature=0.3,
                     bypass_cache=bypass_cache,
@@ -378,6 +541,14 @@ def generate_paraphrase_set(
                 if not cand_q:
                     item_rejections["empty_output"] += 1
                     feedback = "empty paraphrase output"
+                    continue
+                mat_ok, jac_val, mat_reason = is_materially_changed(ex.question, cand_q)
+                last_jac = jac_val
+                is_ident = mat_reason == "identical_after_normalisation"
+                if not mat_ok:
+                    item_rejections["identical" if is_ident else "jaccard_too_high"] += 1
+                    feedback = mat_reason
+                    strong_regen = True
                     continue
                 v_out, v_resp = llm_client.complete_json_target(
                     "judge",
@@ -402,15 +573,28 @@ def generate_paraphrase_set(
             rejection_counts.update(item_rejections)
             if passed:
                 verified_count += 1
+                jaccard_scores.append(round(last_jac, 4))
                 new_flags = list(ex.flags)
-                note = f"paraphrase_v{PARAPHRASE_VERSION}_verified ({checker_model})"
+                note = (
+                    f"paraphrase_v{PARAPHRASE_VERSION}_verified ({checker_model}, "
+                    f"jaccard={last_jac:.3f})"
+                )
                 final_q = rewritten_q
             else:
                 fallback_count += 1
+                if is_ident:
+                    identical_count += 1
                 new_flags = list(
-                    dict.fromkeys([*ex.flags, "fallback_original", "paraphrase_v2_fallback"])
+                    dict.fromkeys(
+                        [
+                            *ex.flags,
+                            "fallback_original",
+                            "paraphrase_v2_fallback",
+                            "paraphrase_invalid",
+                        ]
+                    )
                 )
-                note = f"paraphrase_v{PARAPHRASE_VERSION}_fallback_original: {feedback}"
+                note = f"paraphrase_v{PARAPHRASE_VERSION}_invalid: {feedback}"
                 final_q = ex.question
 
             state_rec = {
@@ -421,6 +605,9 @@ def generate_paraphrase_set(
                 "judge_note": note,
                 "flags": new_flags,
                 "verified": passed,
+                "paraphrase_valid": passed,
+                "identical": (not passed and is_ident),
+                "jaccard": round(last_jac, 4),
                 "rejections": dict(item_rejections),
             }
             with resolved_state.open("a", encoding="utf-8") as sh:
@@ -459,4 +646,8 @@ def generate_paraphrase_set(
         remaining_answerable=max(0, answerable_total - processed_answerable),
         paraphrase_version=PARAPHRASE_VERSION,
         rejection_counts_by_type=dict(sorted(rejection_counts.items())),
+        valid_count=verified_count,
+        invalid_count=fallback_count,
+        identical_count=identical_count,
+        jaccard_scores=jaccard_scores,
     )
