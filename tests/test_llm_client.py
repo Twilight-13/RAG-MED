@@ -439,11 +439,13 @@ def test_per_model_quotas_reasoning_effort_and_cli_llm_usage(
     rc = cli_main(["llm-usage", "--llm-config", str(cfg_yaml)])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "groq/openai/gpt-oss-120b: req=1/950" in out
+    assert "groq/openai/gpt-oss-120b [rolling_24h]: req=1/950" in out
     assert "BELOW_RESERVE" in out
-    assert "groq/qwen/qwen3.8-27b: req=0/950" in out
-    assert "gemini/gemini-3.5-flash-lite: req=1/250" in out
+    assert "groq/qwen/qwen3.8-27b [rolling_24h]: req=0/100" in out
+    assert "gemini/gemini-3.5-flash-lite [calendar_day_utc]: req=1/250" in out
     assert "transient_errors=0" in out
+    assert "oldest_in_window=" in out
+    assert "next_slot_free=" in out
 
 
 def test_5xx_retries_do_not_count_toward_rpd_and_log_transient_errors(

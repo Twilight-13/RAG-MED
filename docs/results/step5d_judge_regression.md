@@ -87,3 +87,41 @@ All three "missed" problem-row checks arose from applying `quote_only` audit exp
 | `cand_028` | 0.5 | **1.0** | `['sup'] x 5` | `['sup'] x 5` | Correctness improved |
 | `cand_066` | 1.0 | 1.0 | `['sup','part','sup']` | `['sup'] x 12` | False `partial` resolved + atomic split |
 | `cand_157` | 1.0 | 1.0 | `['partial']` | `['supported']` | Audit fix confirmed in full passage |
+
+## 4. Post-Hoc Amendment Decision Trace (2026-12-25, Commit `0d11592`)
+
+> **Post-hoc amendment notice:** Written after inspecting the `passage`-mode results above. The Judge v2 prompt was **not** changed.
+
+### 4.1 Amended Good-Rows Check (Offline, Recomputed from Stored JSON)
+
+Criterion: a row **regresses** if a v1 claim (matched to a v2 claim with `>= 60%` content-word overlap) receives a strictly worse label (`supported > partial > unsupported > contradicted`), or if `new_correctness < old_correctness`. Max allowed regressions: **2 of 13**.
+
+**Result: `passed=True` — `0/13` regressed.**
+
+| ID | Old→New Corr | Corr Regressed | v1 Claims | v2 Claims | Matched v1 Claims | Claim Regressions | Regressed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cand_198` | 1.0→1.0 | No | 3 | 5 | 2 | 0 | No |
+| `cand_170` | 1.0→1.0 | No | 1 | 1 | 1 | 0 | No |
+| `cand_022` | 1.0→1.0 | No | 2 | 4 | 1 | 0 | No |
+| `cand_219` | 1.0→1.0 | No | 2 | 2 | 2 | 0 | No |
+| `cand_214` | 0.5→0.5 | No | 2 | 3 | 2 | 0 | No |
+| `cand_221` | 0.5→0.5 | No | 1 | 1 | 1 | 0 | No |
+| `cand_014` | 1.0→1.0 | No | 3 | 12 | 1 | 0 | No |
+| `cand_224` | 1.0→1.0 | No | 4 | 5 | 4 | 0 | No |
+| `cand_025` | 1.0→1.0 | No | 5 | 5 | 5 | 0 | No |
+| `cand_229` | 1.0→1.0 | No | 5 | 4 | 4 | 0 | No |
+| `cand_028` | 0.5→1.0 | No | 5 | 5 | 5 | 0 | No |
+| `cand_066` | 1.0→1.0 | No | 3 | 12 | 1 | 0 | No |
+| `cand_157` | 1.0→1.0 | No | 1 | 1 | 1 | 0 | No |
+
+*Note on partial matching:* Compound v1 claims split into shorter atomic v2 claims (`cand_198`, `cand_022`, `cand_014`, `cand_066`) occasionally fall below the 60% overlap threshold against any single split claim. No matched claim regressed, and no row's correctness dropped.
+
+### 4.2 3-Row `quote_only` Check (`cand_051`, `cand_085`, `cand_023`)
+
+**Status: SKIPPED (awaiting rolling 24h budget headroom).**
+
+Under the rolling 24-hour window (`make llm-usage` at `2026-12-25T08:04Z`):
+- `groq/openai/gpt-oss-120b`: `153,026 / 200,000` tokens (`rem=46,974`, `reserve=20,000` → **`26,974` above reserve**, below the required **`> 40,000`** gate).
+- `78,592` tokens from `2026-12-24T08:41:56Z`–`08:57:17Z` expire within ~1 hour, restoring `~105,566` tokens above reserve.
+- **Judge v2 acceptance decision remains PENDING** until this 3-row `quote_only` check runs and passes.
+

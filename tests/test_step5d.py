@@ -398,3 +398,162 @@ def test_paraphrase_min_gemini_remaining_guard(tmp_path: Path) -> None:
     assert summary.stopped_due_to_budget is True
     assert "drops below 60" in summary.stop_reason
 
+
+def test_rolling_24h_window_seeding_and_slot_free_time(tmp_path: Path) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from evidence_desk.llm.client import LLMClient
+    from evidence_desk.llm.config import load_llm_config
+    from evidence_desk.llm.rate_limit import ProviderRateLimiter
+
+    now_ts = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC).timestamp()
+    # Two calls: one 25h ago (expired), one 2h ago (active)
+    expired_ts = now_ts - (25 * 3600)
+    active_ts = now_ts - (2 * 3600)
+
+    lim = ProviderRateLimiter(wall_clock=lambda: now_ts, rolling_providers=("groq",))
+    lim.seed_rolling_events(
+        "groq",
+        request_events=[(expired_ts, 1000), (active_ts, 500)],
+        model="qwen/qwen3.8-27b",
+    )
+    reqs, toks = lim.get_daily_usage("groq", "qwen/qwen3.8-27b")
+    assert reqs == 1
+    assert toks == 500
+    info_open = lim.get_window_info("groq", "qwen/qwen3.8-27b", rpd=100)
+    assert info_open["window_mode"] == "rolling_24h"
+    assert info_open["oldest_call_ts"] == active_ts
+    assert info_open["seconds_until_free"] == 0.0
+
+    # At cap (rpd=1), next slot frees exactly 24h after active_ts (22h from now)
+    info_full = lim.get_window_info("groq", "qwen/qwen3.8-27b", rpd=1)
+    assert info_full["next_slot_free_ts"] == active_ts + 86400.0
+    assert pytest.approx(info_full["seconds_until_free"], abs=1e-6) == 22 * 3600
+
+    # Verify LLMClient seeds Groq by rolling 24h (crosses midnight UTC) and Gemini by UTC day
+    log_path = tmp_path / "llm_calls.jsonl"
+    yesterday_recent = datetime.fromtimestamp(now_ts - 14 * 3600, tz=UTC).isoformat()
+    yesterday_old = datetime.fromtimestamp(now_ts - 26 * 3600, tz=UTC).isoformat()
+    today_recent = datetime.fromtimestamp(now_ts - 3600, tz=UTC).isoformat()
+    entries = [
+        {
+            "ts": yesterday_recent,
+            "provider": "groq",
+            "model": "qwen/qwen3.8-27b",
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "cached": False,
+            "error": None,
+        },
+        {
+            "ts": yesterday_old,
+            "provider": "groq",
+            "model": "qwen/qwen3.8-27b",
+            "prompt_tokens": 999,
+            "completion_tokens": 0,
+            "cached": False,
+            "error": None,
+        },
+        {
+            "ts": yesterday_recent,
+            "provider": "gemini",
+            "model": "gemini-3.5-flash-lite",
+            "prompt_tokens": 200,
+            "completion_tokens": 0,
+            "cached": False,
+            "error": None,
+        },
+        {
+            "ts": today_recent,
+            "provider": "gemini",
+            "model": "gemini-3.5-flash-lite",
+            "prompt_tokens": 300,
+            "completion_tokens": 0,
+            "cached": False,
+            "error": None,
+        },
+    ]
+    log_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    cfg = load_llm_config(Path("configs/llm.yaml")).model_copy(update={"calls_log_path": log_path})
+    client = LLMClient(cfg, rate_limiter=ProviderRateLimiter(wall_clock=lambda: now_ts))
+    g_reqs, g_toks = client._limiter.get_daily_usage("groq", "qwen/qwen3.8-27b")
+    assert (g_reqs, g_toks) == (1, 150)
+    m_reqs, m_toks = client._limiter.get_daily_usage("gemini", "gemini-3.5-flash-lite")
+    assert (m_reqs, m_toks) == (1, 300)
+    client.close()
+
+
+def test_qwen_rpd_cap_is_100() -> None:
+    from evidence_desk.llm.config import load_llm_config
+
+    cfg = load_llm_config(Path("configs/llm.yaml"))
+    qwen_limits = cfg.providers["groq"].limits_for_model("qwen/qwen3.8-27b")
+    assert qwen_limits.rpd == 100
+    gpt_limits = cfg.providers["groq"].limits_for_model("openai/gpt-oss-120b")
+    assert gpt_limits.rpd == 950
+
+
+def test_amended_good_rows_regression_toy_data() -> None:
+    from evidence_desk.eval.judge_v2 import evaluate_good_rows_regression
+
+    v1 = {
+        "good_split": [
+            {"claim": "Midodrine raises standing systolic blood pressure.", "label": "supported"}
+        ],
+        "good_improved": [
+            {"claim": "Dance improves balance scores significantly.", "label": "partial"}
+        ],
+        "bad_label_drop": [
+            {"claim": "Safinamide reduces OFF time without dyskinesia.", "label": "supported"}
+        ],
+        "bad_corr_drop": [
+            {"claim": "FMT did not improve MoCA cognitive scores.", "label": "supported"}
+        ],
+    }
+    rows = [
+        {
+            "id": "good_split",
+            "old_correctness": 1.0,
+            "new_correctness": 1.0,
+            "new_claims": [
+                {
+                    "claim": "Midodrine raises standing systolic blood pressure.",
+                    "label": "supported",
+                },
+                {"claim": "Midodrine acts quickly after dosing.", "label": "supported"},
+            ],
+        },
+        {
+            "id": "good_improved",
+            "old_correctness": 0.5,
+            "new_correctness": 1.0,
+            "new_claims": [
+                {"claim": "Dance improves balance scores significantly.", "label": "supported"}
+            ],
+        },
+        {
+            "id": "bad_label_drop",
+            "old_correctness": 1.0,
+            "new_correctness": 1.0,
+            "new_claims": [
+                {"claim": "Safinamide reduces OFF time without dyskinesia.", "label": "partial"}
+            ],
+        },
+        {
+            "id": "bad_corr_drop",
+            "old_correctness": 1.0,
+            "new_correctness": 0.5,
+            "new_claims": [
+                {"claim": "FMT did not improve MoCA cognitive scores.", "label": "supported"}
+            ],
+        },
+    ]
+    res = evaluate_good_rows_regression(rows, v1, max_regressed=2)
+    assert res["passed"] is True
+    assert res["regressed_ids"] == ["bad_label_drop", "bad_corr_drop"]
+
+    res_strict = evaluate_good_rows_regression(rows, v1, max_regressed=1)
+    assert res_strict["passed"] is False
+
+

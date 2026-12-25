@@ -41,7 +41,8 @@ providers:
         tpd_stop_reserve_fraction: 0.10
       qwen/qwen3.8-27b:
         rpm: 25
-        rpd: 950
+        # Live Groq 429 on 2026-12-25 showed: RPD Limit 100, Used 100 (rolling 24h window).
+        rpd: 100
         tpm: 7500
         tpd: 200000
         tpd_stop_reserve_fraction: 0.10

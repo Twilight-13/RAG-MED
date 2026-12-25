@@ -183,9 +183,14 @@ class LLMClient:
         if not log_path.exists():
             return
         today = self._limiter.current_day()
+        now_ts = self._limiter._wall_clock()
+        rolling_cutoff = now_ts - 86400.0
         counts: dict[tuple[str, str], int] = {}
         tokens: dict[tuple[str, str], int] = {}
         transients: dict[tuple[str, str], int] = {}
+        oldest_cal_ts: dict[tuple[str, str], float] = {}
+        rolling_reqs: dict[tuple[str, str], list[tuple[float, int]]] = {}
+        rolling_trans: dict[tuple[str, str], list[float]] = {}
         try:
             with log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -196,12 +201,22 @@ class LLMClient:
                         row = json.loads(stripped)
                     except json.JSONDecodeError:
                         continue
-                    ts = str(row.get("ts", ""))
-                    if not ts.startswith(today) or row.get("cached", False):
+                    if row.get("cached", False):
                         continue
+                    ts_str = str(row.get("ts", ""))
                     prov = str(row.get("provider", ""))
                     mod = str(row.get("model", ""))
-                    if not prov or not mod:
+                    if not prov or not mod or not ts_str:
+                        continue
+                    is_roll = self._limiter.is_rolling(prov)
+                    try:
+                        row_ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        continue
+                    if is_roll:
+                        if row_ts <= rolling_cutoff:
+                            continue
+                    elif not ts_str.startswith(today):
                         continue
                     key = (prov, mod)
                     err = row.get("error")
@@ -209,11 +224,16 @@ class LLMClient:
                     # Count ONLY 2xx (error is None) and HTTP 429 toward daily RPD cap
                     counted_request = err is None or err_str.startswith("HTTP 429")
                     if counted_request:
-                        counts[key] = counts.get(key, 0) + 1
                         tok = int(row.get("prompt_tokens") or 0) + int(
                             row.get("completion_tokens") or 0
                         )
-                        tokens[key] = tokens.get(key, 0) + tok
+                        if is_roll:
+                            rolling_reqs.setdefault(key, []).append((row_ts, tok))
+                        else:
+                            counts[key] = counts.get(key, 0) + 1
+                            tokens[key] = tokens.get(key, 0) + tok
+                            if key not in oldest_cal_ts or row_ts < oldest_cal_ts[key]:
+                                oldest_cal_ts[key] = row_ts
                     is_transient = (
                         int(row.get("transient_errors") or 0) > 0
                         or bool(row.get("transient_error", False))
@@ -234,11 +254,24 @@ class LLMClient:
                     )
                     if is_transient:
                         inc = int(row.get("transient_errors") or 1)
-                        transients[key] = transients.get(key, 0) + inc
+                        if is_roll:
+                            rolling_trans.setdefault(key, []).extend([row_ts] * inc)
+                        else:
+                            transients[key] = transients.get(key, 0) + inc
         except OSError:
             return
+        for key in set(rolling_reqs) | set(rolling_trans):
+            prov, mod = key
+            self._limiter.seed_rolling_events(
+                prov,
+                request_events=rolling_reqs.get(key, []),
+                transient_timestamps=rolling_trans.get(key, []),
+                model=mod,
+            )
         for (prov, mod), count in counts.items():
-            self._limiter.seed_daily_count(prov, count, model=mod)
+            self._limiter.seed_daily_count(
+                prov, count, model=mod, oldest_ts=oldest_cal_ts.get((prov, mod))
+            )
         for (prov, mod), tok_total in tokens.items():
             self._limiter.seed_daily_tokens(prov, tok_total, model=mod)
         for (prov, mod), tr_total in transients.items():
@@ -259,6 +292,7 @@ class LLMClient:
 
         reqs, toks = self._limiter.get_daily_usage(provider, model)
         limits = prov_cfg.limits_for_model(model)
+        win_info = self._limiter.get_window_info(provider, model, rpd=limits.rpd)
         reserve_tokens = (
             int(limits.tpd * limits.tpd_stop_reserve_fraction) if limits.tpd is not None else None
         )
@@ -284,6 +318,10 @@ class LLMClient:
             "transient_errors": self._limiter.get_transient_errors(provider, model),
             "below_reserve": below_reserve,
             "requests_exhausted": reqs >= limits.rpd,
+            "window_mode": win_info["window_mode"],
+            "oldest_call_ts": win_info["oldest_call_ts"],
+            "next_slot_free_ts": win_info["next_slot_free_ts"],
+            "seconds_until_free": win_info["seconds_until_free"],
         }
 
     def all_daily_usage(self) -> list[dict[str, Any]]:

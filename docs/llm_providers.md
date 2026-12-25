@@ -64,7 +64,14 @@ Verified on `2026-11-30` and re-checked on `2026-12-01` from `https://console.gr
 | `qwen/qwen3.8-27b` | Preview | 30 | 1,000 | 8,000 | 200,000 | 131K ctx; zero reasoning tokens at Groq `default` |
 | `openai/gpt-oss-safeguard-20b` | Preview | 3 | 1,000 | 2,000 | 200,000 | Safety/classification |
 
-- **Conservative configurable defaults in `configs/llm.yaml`:** Per-model limits under `providers.groq.models` default to `rpm: 25` (< 30 RPM), `rpd: 950` (< 1,000 RPD), `tpm: 7500` (< 8,000 TPM rolling 60s window), `tpd: 200000`, `tpd_stop_reserve_fraction: 0.10` (each Groq model stops independently when under 10% (`<= 20,000`) of its daily budget remains). Live `/openai/v1/models` and chat-completions check on `2026-12-01` re-confirmed `qwen/qwen3.8-27b` (`200 OK` JSON).
+- **Conservative configurable defaults in `configs/llm.yaml`:** Per-model limits under `providers.groq.models` default to `rpm: 25` (< 30 RPM), `tpm: 7500` (< 8,000 TPM rolling 60s window), `tpd: 200000`, `tpd_stop_reserve_fraction: 0.10` (each Groq model stops independently when under 10% (`<= 20,000`) of its daily budget remains). `openai/gpt-oss-120b` keeps `rpd: 950` (no `gpt-oss` 429 observed in `logs/llm_calls.jsonl` yet). `qwen/qwen3.8-27b` is tightened to **`rpd: 100`** per the live 429 observed below. Live `/openai/v1/models` and chat-completions check on `2026-12-01` re-confirmed `qwen/qwen3.8-27b` (`200 OK` JSON).
+- **Live Groq 429 findings (`2026-12-25`, from `logs/llm_calls.jsonl`):**
+  - `qwen/qwen3.8-27b` RPD (100/day, rolling window):
+    > `HTTP 429: {"error":{"message":"Rate limit reached for model \`qwen/qwen3.8-27b\` in organization \`org_01k2hpk8zsfsgt1z2cfhhcttzx\` service tier \`on_demand\` on requests per day (RPD): Limit 100, Used 100, Requested 1. Please try again in 14m24s. Need mor`
+  - `qwen/qwen3.8-27b` RPM (also observed lower than the public Free Plan table's 30 RPM; `configs/llm.yaml` `rpm` left unchanged for now and noted here):
+    > `HTTP 429: {"error":{"message":"Rate limit reached for model \`qwen/qwen3.8-27b\` in organization \`org_01k2hpk8zsfsgt1z2cfhhcttzx\` service tier \`on_demand\` on requests per minute (RPM): Limit 10, Used 10, Requested 1. Please try again in 6s. Need more t`
+  - `openai/gpt-oss-120b`: **No 429 entries** recorded in `logs/llm_calls.jsonl` (RPD/RPM left unchanged at `950` / `25`).
+- **Rolling 24-hour window accounting:** Because Groq enforces a rolling window, Groq per-model request and token usage in `ProviderRateLimiter` and `LLMClient` is tracked over a **rolling 24-hour window** seeded from the last 24 hours of `logs/llm_calls.jsonl`. Gemini RPD continues on its calendar-day basis (official Google docs confirm Gemini RPD resets at **midnight Pacific Time**, not rolling 24h; code currently seeds by UTC calendar day). `make llm-usage` prints, per model, the oldest call in the window and when the next request slot frees.
 
 ---
 

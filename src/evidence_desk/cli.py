@@ -544,10 +544,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "llm-usage":
+        from datetime import UTC, datetime
+
         llm_cfg = load_llm_config(args.llm_config)
         client = LLMClient(llm_cfg)
         rows = client.all_daily_usage()
-        print(f"LLM daily usage (UTC date={client._limiter.current_day()}):")
+        print(
+            f"LLM usage (Gemini: UTC calendar day; Groq: rolling 24h; "
+            f"UTC date={client._limiter.current_day()}):"
+        )
         for row in rows:
             tpd_cap = row["tpd_cap"]
             tok_part = (
@@ -561,10 +566,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if row["requests_exhausted"]
                 else ("BELOW_RESERVE" if row["below_reserve"] else "OK")
             )
+            oldest_ts = row.get("oldest_call_ts")
+            oldest_str = (
+                datetime.fromtimestamp(float(oldest_ts), tz=UTC).isoformat(timespec="seconds")
+                if oldest_ts is not None
+                else "none"
+            )
+            secs_free = float(row.get("seconds_until_free") or 0.0)
+            if secs_free > 0.0 and row.get("next_slot_free_ts") is not None:
+                free_iso = datetime.fromtimestamp(
+                    float(row["next_slot_free_ts"]), tz=UTC
+                ).isoformat(timespec="seconds")
+                mins = int(round(secs_free / 60.0))
+                hrs, rem_m = divmod(mins, 60)
+                free_str = f"{free_iso} (in {hrs}h{rem_m:02d}m)"
+            else:
+                free_str = "now"
+            win_mode = row.get("window_mode", "calendar_day_utc")
             print(
-                f"  {row['provider']}/{row['model']}: "
+                f"  {row['provider']}/{row['model']} [{win_mode}]: "
                 f"req={row['daily_requests']}/{row['rpd_cap']} (rem={row['requests_remaining']}) "
-                f"| {tok_part} | transient_errors={row['transient_errors']} | status={status}"
+                f"| {tok_part} | transient_errors={row['transient_errors']} | status={status}\n"
+                f"    oldest_in_window={oldest_str} | next_slot_free={free_str}"
             )
         return 0
 

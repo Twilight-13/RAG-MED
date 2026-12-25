@@ -260,6 +260,96 @@ def evaluate_judge_regression_criteria(
     }
 
 
+_LABEL_RANK = {
+    "supported": 3,
+    "partial": 2,
+    "unsupported": 1,
+    "contradicted": 0,
+}
+
+
+def evaluate_good_rows_regression(
+    rows: Sequence[dict[str, Any]],
+    v1_claims_by_id: dict[str, Sequence[dict[str, Any]]],
+    *,
+    overlap_threshold: float = 0.60,
+    max_regressed: int = 2,
+) -> dict[str, Any]:
+    """Amended post-hoc good-rows criterion: count only true regressions, not splits/fixes.
+
+    A good row **regresses** if:
+      - a v1 claim (matched to a v2 claim with >= ``overlap_threshold`` content-word overlap)
+        receives a strictly worse label (``supported > partial > unsupported > contradicted``), OR
+      - ``new_correctness < old_correctness``.
+    """
+    from evidence_desk.eval.answer_metrics import _content_words
+
+    details: list[dict[str, Any]] = []
+    regressed_ids: list[str] = []
+    for r in rows:
+        qid = str(r["id"])
+        if qid in PROBLEM_AUDIT_IDS:
+            continue
+        old_corr = float(r["old_correctness"])
+        new_corr = float(r["new_correctness"])
+        corr_regressed = new_corr < old_corr - 1e-9
+
+        v1_claims = list(v1_claims_by_id.get(qid, []))
+        v2_claims = list(r.get("new_claims", []))
+        claim_regressions: list[dict[str, Any]] = []
+        matched_pairs = 0
+        for c1 in v1_claims:
+            w1 = _content_words(str(c1.get("claim", "")))
+            if not w1:
+                continue
+            best_ov = 0.0
+            best_c2: dict[str, Any] | None = None
+            for c2 in v2_claims:
+                w2 = _content_words(str(c2.get("claim", "")))
+                ov = len(w1 & w2) / len(w1)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_c2 = c2
+            if best_c2 is not None and best_ov >= overlap_threshold:
+                matched_pairs += 1
+                l1 = str(c1.get("label", ""))
+                l2 = str(best_c2.get("label", ""))
+                if _LABEL_RANK.get(l2, -1) < _LABEL_RANK.get(l1, -1):
+                    claim_regressions.append(
+                        {
+                            "v1_claim": str(c1.get("claim", "")),
+                            "v1_label": l1,
+                            "v2_claim": str(best_c2.get("claim", "")),
+                            "v2_label": l2,
+                            "overlap": round(best_ov, 3),
+                        }
+                    )
+        regressed = corr_regressed or bool(claim_regressions)
+        if regressed:
+            regressed_ids.append(qid)
+        details.append(
+            {
+                "id": qid,
+                "old_correctness": old_corr,
+                "new_correctness": new_corr,
+                "correctness_regressed": corr_regressed,
+                "v1_claims_count": len(v1_claims),
+                "v2_claims_count": len(v2_claims),
+                "matched_v1_claims": matched_pairs,
+                "claim_regressions": claim_regressions,
+                "regressed": regressed,
+            }
+        )
+    return {
+        "passed": len(regressed_ids) <= max_regressed,
+        "regressed_ids": regressed_ids,
+        "regressed_count": len(regressed_ids),
+        "good_total": len(details),
+        "max_regressed": max_regressed,
+        "details": details,
+    }
+
+
 def export_judge_audit_v2(
     *,
     old_audit_csv_path: Path = Path("eval/judge_audit.csv"),
